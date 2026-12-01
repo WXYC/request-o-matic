@@ -442,3 +442,9 @@ class TestBuildSimpleSlackBlocks:
         assert blocks[0]["type"] == "section"
         assert blocks[1]["type"] == "context"
         assert "Try a different search term" in blocks[1]["elements"][0]["text"]
+
+    def test_public_simple_blocks_are_not_escaped(self):
+        """Escaping is quarantine-only (#292): the public post's rendering is unchanged."""
+        blocks = build_simple_slack_blocks(message="Duke Ellington & John Coltrane <3")
+
+        assert blocks[0]["text"]["text"] == "*Duke Ellington & John Coltrane <3*"

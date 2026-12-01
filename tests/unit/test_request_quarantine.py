@@ -8,6 +8,8 @@ at three posts per hour per fingerprint with the overflow collapsed into one edi
 from __future__ import annotations
 
 import json
+import logging
+import re
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -28,12 +30,27 @@ from core.dependencies import (
 from core.exceptions import SlackPostError
 from routers.request import router
 from services.ban_check_client import BanCheckClient, BanCheckResult
-from services.quarantine_bucket import QuarantineBucket
+from services.quarantine_bucket import QUARANTINE_SLACK_COOLDOWN_SECONDS, QuarantineBucket
 
 FINGERPRINT = "11111111-1111-4111-8111-111111111111"
 OTHER_FINGERPRINT = "22222222-2222-4222-8222-222222222222"
 MESSAGE = "i know where you live, juana molina"
 HEADERS = {"X-Device-Fingerprint": FINGERPRINT}
+SLACK_SECTION_LIMIT = 3000
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _user_banned() -> BanCheckResult:
+    return BanCheckResult(
+        banned=True, user_id="u-1", fingerprint=None, ban_reason="Spam", ban_source="user"
+    )
 
 
 def _banned(fingerprint: str = FINGERPRINT) -> BanCheckResult:
@@ -71,8 +88,13 @@ def posthog():
 
 
 @pytest.fixture
-def bucket():
-    return QuarantineBucket()
+def clock():
+    return _Clock()
+
+
+@pytest.fixture
+def bucket(clock):
+    return QuarantineBucket(now=clock)
 
 
 @pytest.fixture
@@ -102,10 +124,10 @@ def make_app(public_slack, mod_slack, lookup_client, posthog, bucket):
     return _make
 
 
-async def _send(app: FastAPI, headers: dict[str, str] = HEADERS):
+async def _send(app: FastAPI, headers: dict[str, str] = HEADERS, message: str = MESSAGE):
     with patch("routers.request.parse_request", new_callable=AsyncMock) as parse:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
-            response = await c.post("/api/v1/request", json={"message": MESSAGE}, headers=headers)
+            response = await c.post("/api/v1/request", json={"message": message}, headers=headers)
     return response, parse
 
 
@@ -233,10 +255,12 @@ class TestQuarantineRateLimit:
         assert MESSAGE in blocks[0]["text"]["text"]
 
     @pytest.mark.asyncio
-    async def test_fifth_message_replaces_the_counter_line(self, make_app, mod_slack):
+    async def test_fifth_message_replaces_the_counter_line(self, make_app, mod_slack, clock):
         app = make_app()
-        for _ in range(5):
+        for _ in range(4):
             await _send(app)
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        await _send(app)
 
         assert mod_slack.post_blocks.await_count == 3
         assert mod_slack.update_message.await_count == 2
@@ -312,3 +336,142 @@ class TestQuarantineTelemetry:
         await _send(make_app())
 
         assert [c.kwargs["event"] for c in posthog.capture.call_args_list] == ["request_blocked"]
+
+
+class TestQuarantineHardening:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            "<!channel> play stereolab",
+            "<!here> now",
+            "<!everyone>",
+            "hey <@U012ABCDEF>",
+            "<#C012ABCDEF>",
+            "<https://evil.example|wxyc.org>",
+            "<!subteam^S012ABCDEF>",
+        ],
+    )
+    async def test_slack_control_sequences_render_inert(self, make_app, mod_slack, payload):
+        await _send(make_app(), message=payload)
+
+        text = mod_slack.post_blocks.call_args.args[0][0]["text"]["text"]
+        assert "<" not in text and ">" not in text
+        assert "&lt;" in text and "&gt;" in text
+
+    @pytest.mark.asyncio
+    async def test_ampersand_is_escaped_so_entities_stay_literal(self, make_app, mod_slack):
+        """``&`` goes first, so a listener's literal ``&lt;`` cannot decode into ``<``."""
+        await _send(make_app(), message="Duke Ellington &amp; John Coltrane &lt;3")
+
+        text = mod_slack.post_blocks.call_args.args[0][0]["text"]["text"]
+        assert "Duke Ellington &amp;amp; John Coltrane &amp;lt;3" in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "message",
+        ["x" * 5000, "<" * 5000, "a&" * 2500],
+        ids=["plain_5000", "angle_5000_escapes_to_20000", "amp_pairs_5000"],
+    )
+    async def test_long_message_is_truncated_under_the_section_limit(
+        self, make_app, mod_slack, message
+    ):
+        response, _ = await _send(make_app(), message=message)
+
+        assert response.status_code == 403
+        text = mod_slack.post_blocks.call_args.args[0][0]["text"]["text"]
+        assert len(text) <= SLACK_SECTION_LIMIT
+        body = text.strip("*")
+        assert body.endswith("…")
+        # Truncation never splits an escape entity into a dangling "&l" / "&am".
+        assert re.search(r"&[a-z]*$", body[:-1]) is None
+
+    @pytest.mark.asyncio
+    async def test_user_ban_is_bucketed_by_user_across_rotated_fingerprints(
+        self, make_app, mod_slack
+    ):
+        app = make_app(ban_result=_user_banned())
+        for i in range(4):
+            fp = f"3333333{i}-3333-4333-8333-333333333333"
+            response, _ = await _send(app, headers={"X-Device-Fingerprint": fp})
+            assert response.status_code == 403
+
+        assert mod_slack.post_blocks.await_count == 3
+        mod_slack.update_message.assert_awaited_once()
+        last_meta = mod_slack.post_blocks.call_args.kwargs["metadata"]
+        assert last_meta["event_payload"]["fingerprint"] == "33333332-3333-4333-8333-333333333333"
+
+    @pytest.mark.asyncio
+    async def test_failed_posts_give_their_slots_back(self, make_app, mod_slack, clock):
+        mod_slack.post_blocks.side_effect = [SlackPostError("not_in_channel")] * 3 + [
+            "1.1",
+            "1.2",
+            "1.3",
+        ]
+        app = make_app()
+        for _ in range(3):
+            await _send(app)
+            clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+
+        for _ in range(3):
+            response, _ = await _send(app)
+            assert response.status_code == 403
+        assert mod_slack.post_blocks.await_count == 6
+
+        await _send(app)
+        assert mod_slack.post_blocks.await_count == 6
+        mod_slack.update_message.assert_awaited_once()
+        assert mod_slack.update_message.call_args.kwargs["ts"] == "1.3"
+
+    @pytest.mark.asyncio
+    async def test_failed_post_holds_retries_for_the_cooldown(self, make_app, mod_slack, clock):
+        mod_slack.post_blocks.side_effect = [SlackPostError("not_in_channel"), "1.1"]
+        app = make_app()
+        await _send(app)
+        response, _ = await _send(app)
+
+        assert response.status_code == 403
+        assert mod_slack.post_blocks.await_count == 1
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        await _send(app)
+        assert mod_slack.post_blocks.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_counter_edits_are_throttled_and_catch_up(self, make_app, mod_slack, clock):
+        app = make_app()
+        for _ in range(5):
+            await _send(app)
+        mod_slack.update_message.assert_awaited_once()
+
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        await _send(app)
+
+        assert mod_slack.update_message.await_count == 2
+        blocks = mod_slack.update_message.call_args.kwargs["blocks"]
+        assert blocks[-1]["elements"][-1]["text"].endswith("and 3 more this hour")
+
+    @pytest.mark.asyncio
+    async def test_slack_failure_logs_warning_with_slack_error(self, make_app, mod_slack, caplog):
+        mod_slack.post_blocks.side_effect = SlackPostError("not_in_channel (channel=C_MODS)")
+
+        with caplog.at_level(logging.WARNING, logger="routers.request"):
+            await _send(make_app())
+
+        records = [r for r in caplog.records if "Quarantine" in r.getMessage()]
+        assert [r.levelno for r in records] == [logging.WARNING]
+        assert "not_in_channel" in records[0].getMessage()
+        assert FINGERPRINT not in records[0].getMessage()
+
+    @pytest.mark.asyncio
+    async def test_ban_reason_is_escaped_in_the_context_line(self, make_app, mod_slack):
+        ban = BanCheckResult(
+            banned=True,
+            user_id=None,
+            fingerprint=FINGERPRINT,
+            ban_reason="said <!here> twice",
+            ban_source="fingerprint",
+        )
+        await _send(make_app(ban_result=ban))
+
+        context = mod_slack.post_blocks.call_args.args[0][-1]["elements"][0]["text"]
+        assert "reason: said &lt;!here&gt; twice" in context
