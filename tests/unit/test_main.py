@@ -1,6 +1,8 @@
 """Unit tests for main.py."""
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
 
 
 def _openapi_paths(app) -> set[str]:
@@ -188,3 +190,26 @@ class TestAppLifespan:
 
             # Lifespan should be an async context manager
             assert callable(lifespan)
+
+    @pytest.mark.asyncio
+    async def test_shutdown_drains_quarantine_tasks_before_closing_the_http_client(self):
+        """A quarantine Slack call must not find the shared client already closed."""
+        with patch.dict("os.environ", {"GROQ_API_KEY": "test_key"}):
+            from config.settings import get_settings
+
+            get_settings.cache_clear()
+
+            import main
+
+        order = Mock()
+        with (
+            patch.object(main, "drain_quarantine_tasks", AsyncMock()) as drain,
+            patch.object(main, "close_http_client", AsyncMock()) as close,
+            patch.object(main, "shutdown_posthog"),
+        ):
+            order.attach_mock(drain, "drain")
+            order.attach_mock(close, "close")
+            async with main.lifespan(main.app):
+                pass
+
+        assert [c[0] for c in order.mock_calls] == ["drain", "close"]

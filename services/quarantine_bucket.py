@@ -65,6 +65,10 @@ class _State:
     post_after: float = float("-inf")
     edit_after: float = float("-inf")
     trailing: bool = False
+    #: The post now showing a counter. Kept apart from ``posts`` so the window's expiry and the
+    #: sweep cannot lose it before :meth:`QuarantineBucket.take_stale_counter` restores it; one
+    #: per key, dropped once restored.
+    carrier: QuarantineSlot | None = None
     #: Serializes this key's ``chat.update`` calls so edits land in the order they were claimed.
     edit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -73,8 +77,8 @@ class QuarantineBucket:
     """Rolling-window post counter keyed by user id (user-level ban) or fingerprint.
 
     ``now`` and ``sleep`` are injectable so tests never wait: the trailing counter edit sleeps
-    through ``sleep``. :meth:`admit` and :meth:`suppressed` prune a key; the other methods act
-    on what :meth:`admit` just pruned, so a suppressed request prunes once.
+    through ``sleep``. :meth:`admit` prunes a key; the other methods act on what it just pruned,
+    so a suppressed request prunes once.
     """
 
     def __init__(
@@ -98,7 +102,7 @@ class QuarantineBucket:
         state = self._state.get(key) or _State()
         now = self._now()
         self._expire(state, now)
-        if state.posts or state.suppressed_at or state.post_after > now:
+        if state.posts or state.suppressed_at or state.post_after > now or state.carrier:
             self._state[key] = state
         else:
             self._state.pop(key, None)
@@ -160,10 +164,6 @@ class QuarantineBucket:
         """Attach the posted message's ``ts`` and blocks to the slot :meth:`admit` reserved."""
         slot.ts, slot.blocks = ts, blocks
 
-    def suppressed(self, key: str) -> int:
-        """Messages withheld for this key inside the current window."""
-        return len(self._prune(key).suppressed_at)
-
     def _owed(self, state: _State) -> tuple[QuarantineSlot, int] | None:
         """The newest live post and the count it should show, if that exceeds what it shows.
 
@@ -196,6 +196,7 @@ class QuarantineBucket:
         assert target.ts is not None and target.blocks is not None
         state.edit_after = self._now() + QUARANTINE_SLACK_COOLDOWN_SECONDS
         target.rendered = count
+        state.carrier = target
         return QuarantineEdit(ts=target.ts, blocks=target.blocks, count=count)
 
     def edit_wait(self, key: str) -> float | None:
@@ -228,14 +229,19 @@ class QuarantineBucket:
     ) -> tuple[str, list[dict[str, Any]]] | None:
         """``(ts, blocks)`` of an older post still showing a counter, so it can be restored.
 
-        Called once ``new_target`` is recorded and becomes the post counters go to: the caller
-        edits the old post back to its stored blocks, leaving one counter line per key.
+        Called once ``new_target`` is recorded and becomes the post counters go to, before any
+        counter is claimed for it: the caller edits the old post back to its stored blocks,
+        leaving one counter line per key. The carrier is found even after it has aged out of the
+        window.
         """
-        for post in self._get(key).posts:
-            if post is not new_target and post.rendered and post.ts and post.blocks:
-                post.rendered = 0
-                return post.ts, post.blocks
-        return None
+        state = self._state.get(key)
+        carrier = state.carrier if state else None
+        if state is None or carrier is None or carrier is new_target:
+            return None
+        state.carrier = None
+        carrier.rendered = 0
+        assert carrier.ts is not None and carrier.blocks is not None  # set by claim_edit
+        return carrier.ts, carrier.blocks
 
     def edit_lock(self, key: str) -> asyncio.Lock:
         """The lock that orders this key's ``chat.update`` calls."""

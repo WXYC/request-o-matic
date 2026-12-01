@@ -50,6 +50,11 @@ def _post(bucket: QuarantineBucket, fp: str, ts: str) -> str:
     return "post"
 
 
+def _withheld(bucket: QuarantineBucket, fp: str) -> int:
+    """Messages withheld for ``fp`` inside the current window, read from the internal store."""
+    return len(bucket._prune(fp).suppressed_at)
+
+
 def _decision(bucket: QuarantineBucket, fp: str) -> str:
     return "suppress" if bucket.admit(fp) is None else "post"
 
@@ -69,9 +74,9 @@ def test_limits_are_three_per_hour():
 
 def test_first_three_post_then_fourth_is_suppressed(bucket):
     assert [_post(bucket, FP_A, f"ts{i}") for i in range(3)] == ["post"] * 3
-    assert bucket.suppressed(FP_A) == 0
+    assert _withheld(bucket, FP_A) == 0
     assert _post(bucket, FP_A, "ts3") == "suppress"
-    assert bucket.suppressed(FP_A) == 1
+    assert _withheld(bucket, FP_A) == 1
 
 
 def test_suppressed_counter_accumulates(bucket):
@@ -79,7 +84,7 @@ def test_suppressed_counter_accumulates(bucket):
         _post(bucket, FP_A, f"ts{i}")
     for _ in range(4):
         assert _decision(bucket, FP_A) == "suppress"
-    assert bucket.suppressed(FP_A) == 4
+    assert _withheld(bucket, FP_A) == 4
 
 
 def test_window_rolls_forward(bucket, clock):
@@ -88,7 +93,7 @@ def test_window_rolls_forward(bucket, clock):
     assert _decision(bucket, FP_A) == "suppress"
     clock.t += QUARANTINE_WINDOW_SECONDS + 1
     assert _decision(bucket, FP_A) == "post"
-    assert bucket.suppressed(FP_A) == 0
+    assert _withheld(bucket, FP_A) == 0
 
 
 def test_window_is_rolling_not_fixed(bucket, clock):
@@ -107,7 +112,7 @@ def test_fingerprints_are_independent(bucket):
         _post(bucket, FP_A, f"ts{i}")
     assert _decision(bucket, FP_A) == "suppress"
     assert _decision(bucket, FP_B) == "post"
-    assert bucket.suppressed(FP_B) == 0
+    assert _withheld(bucket, FP_B) == 0
 
 
 def test_claim_edit_has_nothing_to_render_until_something_is_suppressed(bucket):
@@ -226,6 +231,37 @@ def test_a_new_target_hands_back_the_old_counter_line_to_restore_once(bucket, cl
     assert bucket.take_stale_counter(FP_A, slot) is None
 
 
+@pytest.mark.parametrize("sweep", [False, True], ids=["expired", "expired-and-swept"])
+def test_a_counter_carrier_that_aged_out_is_still_restored(bucket, clock, sweep):
+    """The window rolls past the post showing the counter before a new post takes over."""
+    _fill(bucket, FP_A, 1)
+    assert bucket.claim_edit(FP_A) == QuarantineEdit("ts2", BLOCKS, 1)
+    clock.t += QUARANTINE_WINDOW_SECONDS + 1  # every post and suppression has aged out
+    if sweep:
+        bucket.sweep()
+    slot = bucket.admit(FP_A)
+    assert slot is not None
+    bucket.record(slot, ts="ts3", blocks=BLOCKS)
+
+    assert bucket.take_stale_counter(FP_A, slot) == ("ts2", BLOCKS)
+    assert bucket.take_stale_counter(FP_A, slot) is None
+
+
+def test_a_restored_carrier_no_longer_holds_its_key_in_memory(bucket, clock):
+    _fill(bucket, FP_A, 1)
+    assert bucket.claim_edit(FP_A) is not None
+    clock.t += QUARANTINE_WINDOW_SECONDS + 1
+    slot = bucket.admit(FP_A)
+    assert slot is not None
+    bucket.record(slot, ts="ts3", blocks=BLOCKS)
+    assert bucket.take_stale_counter(FP_A, slot) is not None
+    clock.t += QUARANTINE_WINDOW_SECONDS + 1
+
+    bucket.sweep()
+
+    assert FP_A not in bucket._state
+
+
 def test_no_restore_when_the_previous_post_never_carried_a_counter(bucket, clock):
     for i in range(3):
         _post(bucket, FP_A, f"ts{i}")
@@ -273,7 +309,7 @@ def test_release_starts_a_cooldown_before_the_next_post(bucket, clock):
     assert slot is not None
     bucket.release(FP_A, slot)
     assert _decision(bucket, FP_A) == "suppress"
-    assert bucket.suppressed(FP_A) == 1
+    assert _withheld(bucket, FP_A) == 1
     clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
     assert _decision(bucket, FP_A) == "post"
 
@@ -297,7 +333,7 @@ def test_cool_down_keeps_the_slot_but_holds_the_next_post(bucket, clock):
     assert _decision(bucket, FP_A) == "suppress"
     clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
     assert _decision(bucket, FP_A) == "suppress"  # three slots spent: the cap, not the cooldown
-    assert bucket.suppressed(FP_A) == 2
+    assert _withheld(bucket, FP_A) == 2
 
 
 def test_uncertain_newest_post_does_not_block_counter_edits(bucket, clock):
@@ -332,7 +368,7 @@ def test_interleaved_slots_are_settled_by_handle(bucket, clock):
 def test_idle_fingerprint_state_is_dropped(bucket, clock):
     _post(bucket, FP_A, "ts0")
     clock.t += QUARANTINE_WINDOW_SECONDS + 1
-    assert bucket.suppressed(FP_A) == 0
+    assert _withheld(bucket, FP_A) == 0
     assert FP_A not in bucket._state
 
 
@@ -375,7 +411,7 @@ def test_suppressed_history_is_a_deque_pruned_from_the_left(bucket, clock):
         assert bucket.admit(FP_A) is None
     clock.t = 1000.0 + QUARANTINE_WINDOW_SECONDS + 0.5  # cutoff 1000.5: only t=2000 survives
 
-    assert bucket.suppressed(FP_A) == 100
+    assert _withheld(bucket, FP_A) == 100
     history = bucket._state[FP_A].suppressed_at
     assert isinstance(history, deque)
     assert len(history) == 100

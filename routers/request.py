@@ -237,11 +237,32 @@ def _describe_slack_error(exc: BaseException) -> str:
 _quarantine_tasks: set[asyncio.Task[None]] = set()
 
 
+#: How long shutdown lets in-flight quarantine tasks finish before cancelling the rest.
+QUARANTINE_DRAIN_SECONDS = 3.0
+
+
 def _spawn_quarantine_task(coro: Coroutine[Any, Any, None]) -> None:
     """Run ``coro`` off the response path, holding a reference until it is done."""
     task = asyncio.create_task(coro)
     _quarantine_tasks.add(task)
     task.add_done_callback(_quarantine_tasks.discard)
+
+
+async def drain_quarantine_tasks(timeout: float = QUARANTINE_DRAIN_SECONDS) -> None:
+    """Give in-flight quarantine tasks ``timeout`` seconds to finish, then cancel the rest.
+
+    The app lifespan calls this before closing the shared HTTP client, so a Slack call does not
+    find the client closed under it, and a trailing edit asleep in its cooldown (included in the
+    cancellation) does not outlive the app. Tasks spawned while waiting are waited for too.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while _quarantine_tasks and (remaining := deadline - loop.time()) > 0:
+        await asyncio.wait(set(_quarantine_tasks), timeout=remaining)
+    pending = list(_quarantine_tasks)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def _edit_quarantine_post(
@@ -268,22 +289,29 @@ async def _edit_quarantine_post(
 async def _trailing_quarantine_edit(
     key: str, *, slack: SlackService, bucket: QuarantineBucket, channel: str
 ) -> None:
-    """Wait out the key's edit cooldown, then render whatever has been withheld since."""
+    """Wait out the key's edit cooldown, then render whatever has been withheld since.
+
+    Logs a failure at WARNING (via :func:`_describe_slack_error`) rather than raising: nobody
+    awaits a background task.
+    """
     try:
-        while wait := bucket.edit_wait(key):
-            await bucket.sleep(wait)
-    finally:
-        bucket.end_trailing(key)
-    edit = bucket.claim_edit(key)
-    if edit is not None:
-        await _edit_quarantine_post(
-            key,
-            edit.ts,
-            with_suppressed_counter(edit.blocks, edit.count),
-            slack=slack,
-            bucket=bucket,
-            channel=channel,
-        )
+        try:
+            while wait := bucket.edit_wait(key):
+                await bucket.sleep(wait)
+        finally:
+            bucket.end_trailing(key)
+        edit = bucket.claim_edit(key)
+        if edit is not None:
+            await _edit_quarantine_post(
+                key,
+                edit.ts,
+                with_suppressed_counter(edit.blocks, edit.count),
+                slack=slack,
+                bucket=bucket,
+                channel=channel,
+            )
+    except Exception as exc:
+        logger.warning("Quarantine edit failed (%s)", _describe_slack_error(exc))
 
 
 def _converge_quarantine_counter(
@@ -328,20 +356,28 @@ async def _post_quarantine(
             )
         except (SlackPostError, httpx.ConnectError, httpx.HTTPStatusError):
             # Proof nothing was posted: Slack said ok:false, the connection never opened, or
-            # Slack answered with an HTTP error status. Give the slot back.
+            # Slack answered with an HTTP error status. Give the slot back, and render what was
+            # withheld while it was in flight on the newest post that survives.
             bucket.release(key, slot)
+            _converge_quarantine_counter(key, slack=slack, bucket=bucket, channel=channel)
+            raise
+        except Exception:
+            # A timeout may follow delivery: keep the slot spent, but never leave it looking in
+            # flight, and converge the counter onto the newest recorded post as above.
+            bucket.cool_down(key, slot)
+            _converge_quarantine_counter(key, slack=slack, bucket=bucket, channel=channel)
             raise
         except BaseException:
-            # A timeout may follow delivery, and a cancellation (shutdown) leaves it unknown:
-            # keep the slot spent, but never leave it looking in flight.
+            # A cancellation (shutdown) leaves delivery unknown too; spawn nothing new.
             bucket.cool_down(key, slot)
             raise
         if not posted_ts:
             return
         bucket.record(slot, ts=posted_ts, blocks=blocks)
+        # Take the old counter line before this post can claim one and become the carrier.
+        stale = bucket.take_stale_counter(key, slot)
         # Messages withheld while this post was in flight are owed a counter on it now.
         _converge_quarantine_counter(key, slack=slack, bucket=bucket, channel=channel)
-        stale = bucket.take_stale_counter(key, slot)
         if stale is not None:
             await _edit_quarantine_post(key, *stale, slack=slack, bucket=bucket, channel=channel)
     except Exception as exc:
