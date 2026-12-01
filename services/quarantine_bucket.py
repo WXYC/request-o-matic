@@ -29,6 +29,9 @@ class QuarantineSlot:
     at: float
     ts: str | None = None
     blocks: list[dict[str, Any]] | None = None
+    #: Set by :meth:`QuarantineBucket.cool_down` when delivery was uncertain: the slot stays
+    #: spent but will never get a ``ts``, so counter edits pass over it.
+    abandoned: bool = False
 
 
 @dataclass
@@ -78,13 +81,16 @@ class QuarantineBucket:
         state.suppressed_at.append(now)
         return None
 
-    def cool_down(self, key: str) -> None:
+    def cool_down(self, key: str, slot: QuarantineSlot | None = None) -> None:
         """Hold this key's next post for ``QUARANTINE_SLACK_COOLDOWN_SECONDS``.
 
-        Used alone when delivery is uncertain (a timeout): the slot stays spent, since Slack may
-        have posted it. The cooldown stops a broken channel turning every banned message into a
-        failing Slack call.
+        Called with ``slot`` when delivery is uncertain (a timeout): the slot stays spent, since
+        Slack may have posted it, but is marked abandoned so :meth:`claim_edit` moves on to the
+        newest post that has a ``ts``. The cooldown stops a broken channel turning every banned
+        message into a failing Slack call.
         """
+        if slot is not None:
+            slot.abandoned = True
         state = self._prune(key)
         state.post_after = self._now() + QUARANTINE_SLACK_COOLDOWN_SECONDS
         self._state[key] = state
@@ -108,9 +114,10 @@ class QuarantineBucket:
         """``(ts, blocks)`` of the newest post if a counter edit is due, else None.
 
         Only the newest admitted post is ever edited, so the counter stays one line on one post.
-        While that post has no ``ts`` yet (its Slack call is in flight, or its delivery was
-        uncertain) this returns None without starting the throttle, rather than falling back to
-        an older post that would keep a stale counter line once the newest is recorded.
+        While that post has no ``ts`` yet (its Slack call is in flight) this returns None without
+        starting the throttle, rather than falling back to an older post that would keep a stale
+        counter line once the newest is recorded. A post abandoned by :meth:`cool_down` will
+        never get a ``ts``, so it is passed over.
 
         At most one edit per key per ``QUARANTINE_SLACK_COOLDOWN_SECONDS``, and only when another
         banned message arrives: the count is recomputed at each edit, but a burst that ends inside
@@ -119,9 +126,10 @@ class QuarantineBucket:
         """
         state = self._prune(key)
         now = self._now()
-        if now < state.edit_after or not state.posts:
+        live = [p for p in state.posts if not p.abandoned]
+        if now < state.edit_after or not live:
             return None
-        newest = state.posts[-1]
+        newest = live[-1]
         if newest.ts is None or newest.blocks is None:
             return None
         state.edit_after = now + QUARANTINE_SLACK_COOLDOWN_SECONDS

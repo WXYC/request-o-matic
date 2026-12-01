@@ -168,12 +168,27 @@ def test_cool_down_keeps_the_slot_but_holds_the_next_post(bucket, clock):
     """Uncertain delivery (a timeout): the slot stays spent and the next post waits."""
     for i in range(2):
         _post(bucket, FP_A, f"ts{i}")
-    assert bucket.admit(FP_A) is not None
-    bucket.cool_down(FP_A)
+    slot = bucket.admit(FP_A)
+    assert slot is not None
+    bucket.cool_down(FP_A, slot)
     assert _decision(bucket, FP_A) == "suppress"
     clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
     assert _decision(bucket, FP_A) == "suppress"  # three slots spent: the cap, not the cooldown
     assert bucket.suppressed(FP_A) == 2
+
+
+def test_uncertain_newest_post_does_not_block_counter_edits(bucket, clock):
+    """A slot left without a ts by an uncertain delivery stays spent but is never edited."""
+    for i in range(2):
+        _post(bucket, FP_A, f"ts{i}")
+    slot = bucket.admit(FP_A)
+    assert slot is not None
+    bucket.cool_down(FP_A, slot)  # timeout: Slack may or may not have posted it
+    assert _decision(bucket, FP_A) == "suppress"
+    assert bucket.claim_edit(FP_A) == ("ts1", BLOCKS)
+    clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+    assert _decision(bucket, FP_A) == "suppress"  # still three slots spent
+    assert bucket.claim_edit(FP_A) == ("ts1", BLOCKS)
 
 
 def test_interleaved_slots_are_settled_by_handle(bucket, clock):
