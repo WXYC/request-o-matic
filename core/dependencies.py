@@ -680,7 +680,9 @@ async def get_slack_interactivity_service(
 
 
 def get_quarantine_bucket() -> QuarantineBucket:
-    """Process-wide per-fingerprint quarantine rate limit (request-o-matic#292).
+    """Process-wide quarantine rate limit (request-o-matic#292).
+
+    Keyed by user id for a user-level ban, by fingerprint otherwise.
 
     A provider rather than a bare import so tests can override it with a fresh bucket.
     """

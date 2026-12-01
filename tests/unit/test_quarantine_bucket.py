@@ -105,10 +105,16 @@ def test_claim_edit_targets_most_recent_recorded_post(bucket):
     assert bucket.claim_edit(FP_A) == ("ts2", BLOCKS)
 
 
-def test_claim_edit_skips_a_post_that_never_got_a_ts(bucket):
-    _post(bucket, FP_A, "ts0")
-    bucket.admit(FP_A)  # slot reserved; the Slack call is still in flight
-    assert bucket.claim_edit(FP_A) == ("ts0", BLOCKS)
+def test_claim_edit_waits_for_an_in_flight_newest_post(bucket, clock):
+    """A burst keeps one counter line: never edit an older post while the newest is in flight."""
+    for i in range(2):
+        _post(bucket, FP_A, f"ts{i}")
+    slot = bucket.admit(FP_A)  # third slot reserved; the Slack call is still in flight
+    assert slot is not None
+    assert bucket.claim_edit(FP_A) is None
+    clock.t += 1
+    bucket.record(slot, ts="ts2", blocks=BLOCKS)
+    assert bucket.claim_edit(FP_A) == ("ts2", BLOCKS)  # no throttle was started above
 
 
 def test_claim_edit_is_throttled_per_key(bucket, clock):

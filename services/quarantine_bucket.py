@@ -105,7 +105,12 @@ class QuarantineBucket:
         return len(self._prune(key).suppressed_at)
 
     def claim_edit(self, key: str) -> tuple[str, list[dict[str, Any]]] | None:
-        """``(ts, blocks)`` of the newest recorded post if a counter edit is due, else None.
+        """``(ts, blocks)`` of the newest post if a counter edit is due, else None.
+
+        Only the newest admitted post is ever edited, so the counter stays one line on one post.
+        While that post has no ``ts`` yet (its Slack call is in flight, or its delivery was
+        uncertain) this returns None without starting the throttle, rather than falling back to
+        an older post that would keep a stale counter line once the newest is recorded.
 
         At most one edit per key per ``QUARANTINE_SLACK_COOLDOWN_SECONDS``, and only when another
         banned message arrives: the count is recomputed at each edit, but a burst that ends inside
@@ -114,13 +119,13 @@ class QuarantineBucket:
         """
         state = self._prune(key)
         now = self._now()
-        if now < state.edit_after:
+        if now < state.edit_after or not state.posts:
             return None
-        for post in reversed(state.posts):
-            if post.ts is not None and post.blocks is not None:
-                state.edit_after = now + QUARANTINE_SLACK_COOLDOWN_SECONDS
-                return post.ts, post.blocks
-        return None
+        newest = state.posts[-1]
+        if newest.ts is None or newest.blocks is None:
+            return None
+        state.edit_after = now + QUARANTINE_SLACK_COOLDOWN_SECONDS
+        return newest.ts, newest.blocks
 
 
 #: Process-wide instance served by ``core.dependencies.get_quarantine_bucket``.
