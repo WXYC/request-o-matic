@@ -6,6 +6,7 @@ The clock is injected, so nothing here sleeps.
 from __future__ import annotations
 
 from collections import deque
+from typing import Any
 
 import pytest
 
@@ -16,6 +17,7 @@ from services.quarantine_bucket import (
     QUARANTINE_WINDOW_SECONDS,
     QuarantineBucket,
     QuarantineEdit,
+    QuarantineSlot,
 )
 
 FP_A = "11111111-1111-4111-8111-111111111111"
@@ -53,6 +55,11 @@ def _post(bucket: QuarantineBucket, fp: str, ts: str) -> str:
 def _withheld(bucket: QuarantineBucket, fp: str) -> int:
     """Messages withheld for ``fp`` inside the current window, read from the internal store."""
     return len(bucket._prune(fp).suppressed_at)
+
+
+def _stale(bucket: QuarantineBucket, fp: str, slot: QuarantineSlot) -> list[tuple[Any, Any]]:
+    """``(ts, blocks)`` of each older post :meth:`take_stale_counter` hands back to restore."""
+    return [(p.ts, p.blocks) for p in bucket.take_stale_counter(fp, slot)]
 
 
 def _decision(bucket: QuarantineBucket, fp: str) -> str:
@@ -152,13 +159,77 @@ def test_claim_edit_is_throttled_per_key(bucket, clock):
 
 
 def test_claim_edit_without_a_target_does_not_start_the_throttle(bucket):
-    slot = bucket.admit(FP_A)  # reserved but not yet recorded
+    for i in range(2):
+        _post(bucket, FP_A, f"ts{i}")
+    slot = bucket.admit(FP_A)  # the newest slot: reserved but not yet recorded
     assert slot is not None
-    for _ in range(2):
-        _post(bucket, FP_A, "newer")
+    assert bucket.admit(FP_A) is None
+    assert bucket.claim_edit(FP_A) is None
+    assert bucket._state[FP_A].edit_after == float("-inf")
+
+
+def test_an_older_post_recorded_late_leaves_the_newest_counter_alone(bucket):
+    """Slots A then B; B's post returns first and takes the counter, then A's returns."""
+    _post(bucket, FP_A, "ts0")
+    older = bucket.admit(FP_A)
+    newer = bucket.admit(FP_A)
+    assert older is not None and newer is not None
+    bucket.record(newer, ts="newer", blocks=BLOCKS)
     assert bucket.admit(FP_A) is None
     assert bucket.claim_edit(FP_A) == QuarantineEdit("newer", BLOCKS, 1)
-    bucket.record(slot, ts="older", blocks=BLOCKS)
+
+    bucket.record(older, ts="older", blocks=BLOCKS)
+
+    assert _stale(bucket, FP_A, older) == []
+    assert newer.rendered == 1
+
+
+def test_an_unclaimed_failed_edit_is_owed_again(bucket, clock):
+    _fill(bucket, FP_A, 1)
+    edit = bucket.claim_edit(FP_A)
+    assert edit is not None
+    bucket.unclaim(FP_A, edit)  # chat.update failed
+    assert bucket.edit_wait(FP_A) == QUARANTINE_SLACK_COOLDOWN_SECONDS
+    clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+    assert bucket.claim_edit(FP_A) == edit
+
+
+def test_unclaiming_a_superseded_edit_keeps_the_newer_count(bucket, clock):
+    _fill(bucket, FP_A, 1)
+    first = bucket.claim_edit(FP_A)
+    assert first is not None
+    assert bucket.admit(FP_A) is None
+    clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+    assert bucket.claim_edit(FP_A) == QuarantineEdit("ts2", BLOCKS, 2)
+
+    bucket.unclaim(FP_A, first)
+
+    assert bucket.edit_wait(FP_A) is None
+
+
+def test_a_carrier_whose_restore_failed_is_handed_back_again(bucket, clock):
+    _fill(bucket, FP_A, 1)
+    assert bucket.claim_edit(FP_A) is not None
+    clock.t += QUARANTINE_WINDOW_SECONDS + 1
+    first = bucket.admit(FP_A)
+    assert first is not None
+    bucket.record(first, ts="ts3", blocks=BLOCKS)
+    (carrier,) = bucket.take_stale_counter(FP_A, first)
+    bucket.keep_carrier(FP_A, carrier)  # the restore edit failed
+
+    second = bucket.admit(FP_A)
+    assert second is not None
+    bucket.record(second, ts="ts4", blocks=BLOCKS)
+
+    assert _stale(bucket, FP_A, second) == [("ts2", BLOCKS)]
+
+
+def test_no_counter_is_owed_to_a_post_that_has_aged_out(bucket, clock):
+    """A trailing edit can run after the window rolls past the newest post with no admit."""
+    _fill(bucket, FP_A, 1)
+    clock.t += QUARANTINE_WINDOW_SECONDS + 1
+    assert bucket.edit_wait(FP_A) is None
+    assert bucket.claim_edit(FP_A) is None
 
 
 def test_a_count_is_only_rendered_when_higher_than_the_last_one_for_that_ts(bucket, clock):
@@ -227,8 +298,8 @@ def test_a_new_target_hands_back_the_old_counter_line_to_restore_once(bucket, cl
     assert slot is not None
     bucket.record(slot, ts="ts3", blocks=BLOCKS)
 
-    assert bucket.take_stale_counter(FP_A, slot) == ("ts2", BLOCKS)
-    assert bucket.take_stale_counter(FP_A, slot) is None
+    assert _stale(bucket, FP_A, slot) == [("ts2", BLOCKS)]
+    assert _stale(bucket, FP_A, slot) == []
 
 
 @pytest.mark.parametrize("sweep", [False, True], ids=["expired", "expired-and-swept"])
@@ -243,8 +314,8 @@ def test_a_counter_carrier_that_aged_out_is_still_restored(bucket, clock, sweep)
     assert slot is not None
     bucket.record(slot, ts="ts3", blocks=BLOCKS)
 
-    assert bucket.take_stale_counter(FP_A, slot) == ("ts2", BLOCKS)
-    assert bucket.take_stale_counter(FP_A, slot) is None
+    assert _stale(bucket, FP_A, slot) == [("ts2", BLOCKS)]
+    assert _stale(bucket, FP_A, slot) == []
 
 
 def test_a_restored_carrier_no_longer_holds_its_key_in_memory(bucket, clock):
@@ -254,7 +325,7 @@ def test_a_restored_carrier_no_longer_holds_its_key_in_memory(bucket, clock):
     slot = bucket.admit(FP_A)
     assert slot is not None
     bucket.record(slot, ts="ts3", blocks=BLOCKS)
-    assert bucket.take_stale_counter(FP_A, slot) is not None
+    assert _stale(bucket, FP_A, slot) != []
     clock.t += QUARANTINE_WINDOW_SECONDS + 1
 
     bucket.sweep()
@@ -270,7 +341,7 @@ def test_no_restore_when_the_previous_post_never_carried_a_counter(bucket, clock
     slot = bucket.admit(FP_A)
     assert slot is not None
     bucket.record(slot, ts="ts3", blocks=BLOCKS)
-    assert bucket.take_stale_counter(FP_A, slot) is None
+    assert _stale(bucket, FP_A, slot) == []
 
 
 def test_failure_cooldown_suppression_then_new_post_leaves_one_counter_line(bucket, clock):
@@ -288,7 +359,7 @@ def test_failure_cooldown_suppression_then_new_post_leaves_one_counter_line(buck
     slot = bucket.admit(FP_A)
     assert slot is not None
     bucket.record(slot, ts="ts4", blocks=BLOCKS)
-    assert bucket.take_stale_counter(FP_A, slot) == ("ts1", BLOCKS)
+    assert _stale(bucket, FP_A, slot) == [("ts1", BLOCKS)]
 
     assert bucket.admit(FP_A) is None  # three slots spent: the cap
     assert bucket.claim_edit(FP_A) == QuarantineEdit("ts4", BLOCKS, 1)  # not 2: scoped to ts4
