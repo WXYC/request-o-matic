@@ -1,8 +1,31 @@
 """Centralized logging configuration."""
 
 import logging
+import re
 import sys
 from pathlib import Path
+
+_WEBHOOK_PATH = re.compile(r"(https://hooks\.slack\.com/services/)[^\s\"']+")
+
+
+class WebhookUrlFilter(logging.Filter):
+    """Redact the path of a Slack incoming-webhook URL from a log record.
+
+    An incoming webhook's URL path is its credential, and httpx logs every
+    request's full URL at INFO (``HTTP Request: POST <url> "HTTP/1.1 200 OK"``),
+    so without this every webhook post writes the secret to stdout and the log
+    file. The record is rendered, redacted, and its ``args`` cleared, so every
+    handler and integration downstream sees only the redacted text. Records
+    without a webhook URL pass through untouched.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        redacted = _WEBHOOK_PATH.sub(r"\1[redacted]", message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = None
+        return True
 
 
 def setup_logging(
@@ -35,6 +58,12 @@ def setup_logging(
         handlers=handlers,
         force=True,  # Override any existing configuration
     )
+
+    # A logger-level filter: basicConfig(force=True) replaces the root handlers
+    # but leaves this in place, so it is added at most once across calls.
+    httpx_logger = logging.getLogger("httpx")
+    if not any(isinstance(f, WebhookUrlFilter) for f in httpx_logger.filters):
+        httpx_logger.addFilter(WebhookUrlFilter())
 
     logger = logging.getLogger(__name__)
     logger.info(f"Logging configured at {level} level")

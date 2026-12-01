@@ -5,7 +5,10 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from core.logging import get_logger, setup_logging
+import httpx
+import pytest
+
+from core.logging import WebhookUrlFilter, get_logger, setup_logging
 
 
 class TestSetupLogging:
@@ -106,3 +109,35 @@ class TestGetLogger:
         logger1 = get_logger("name1")
         logger2 = get_logger("name2")
         assert logger1 is not logger2
+
+
+WEBHOOK_SECRET = "T0000000/B0000000/s3cr3tWebhookToken"
+
+
+class TestWebhookRedaction:
+    """httpx's INFO request line must not carry the incoming-webhook credential."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [200, 404])
+    async def test_httpx_request_line_redacts_webhook_path(self, caplog, status):
+        with patch("logging.basicConfig"):
+            setup_logging()
+        transport = httpx.MockTransport(lambda request: httpx.Response(status))
+        async with httpx.AsyncClient(transport=transport) as client:
+            with caplog.at_level(logging.INFO, logger="httpx"):
+                await client.post(f"https://hooks.slack.com/services/{WEBHOOK_SECRET}")
+                await client.post("https://slack.com/api/chat.postMessage")
+
+        lines = [r.getMessage() for r in caplog.records if r.name == "httpx"]
+        assert len(lines) == 2
+        assert not [line for line in lines if WEBHOOK_SECRET in line]
+        assert "https://hooks.slack.com/services/[redacted]" in lines[0]
+        assert f"{status} " in lines[0]
+        assert "https://slack.com/api/chat.postMessage" in lines[1]
+
+    def test_redaction_filter_is_installed_once(self):
+        with patch("logging.basicConfig"):
+            setup_logging()
+            setup_logging()
+        filters = [f for f in logging.getLogger("httpx").filters if isinstance(f, WebhookUrlFilter)]
+        assert len(filters) == 1
