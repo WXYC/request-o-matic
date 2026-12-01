@@ -56,6 +56,7 @@ from core.dependencies import (
     get_slack_interactivity_service,
     get_slack_service,
 )
+from core.exceptions import SlackPostError
 from core.server_timing import parse_server_timing
 
 if TYPE_CHECKING:
@@ -230,7 +231,8 @@ async def _quarantine_banned_message(
         key = (ban_result.user_id if user_ban else fingerprint) or ban_result.user_id
         if not channel or slack is None or not key:
             return False
-        if bucket.admit(key) == "suppress":
+        slot = bucket.admit(key)
+        if slot is None:
             target = bucket.claim_edit(key)
             if target is not None:
                 ts, blocks = target
@@ -245,11 +247,14 @@ async def _quarantine_banned_message(
             posted_ts = await slack.post_blocks(
                 blocks, metadata=build_slack_metadata(fingerprint), channel=channel
             )
+        except SlackPostError:
+            bucket.release(key, slot)  # Slack said ok:false, so nothing was posted
+            raise
         except Exception:
-            bucket.release(key)
+            bucket.cool_down(key)  # a timeout may follow delivery: keep the slot spent
             raise
         if posted_ts:
-            bucket.record(key, ts=posted_ts, blocks=blocks)
+            bucket.record(slot, ts=posted_ts, blocks=blocks)
         return True
     except Exception as exc:
         # str(exc) rather than a bare message: SlackPostError names the channel on

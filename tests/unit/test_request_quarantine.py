@@ -13,6 +13,7 @@ import re
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
@@ -420,6 +421,32 @@ class TestQuarantineHardening:
 
         await _send(app)
         assert mod_slack.post_blocks.await_count == 6
+        mod_slack.update_message.assert_awaited_once()
+        assert mod_slack.update_message.call_args.kwargs["ts"] == "1.3"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "uncertain",
+        [httpx.ReadTimeout("read timed out"), ValueError("Expecting value")],
+        ids=["read_timeout", "json_decode"],
+    )
+    async def test_uncertain_delivery_keeps_the_slot_and_cools_down(
+        self, make_app, mod_slack, clock, uncertain
+    ):
+        """Slack may have delivered before the client gave up, so the slot stays spent."""
+        mod_slack.post_blocks.side_effect = [uncertain, "1.2", "1.3", "1.4"]
+        app = make_app()
+        response, _ = await _send(app)
+        assert response.status_code == 403
+
+        await _send(app)
+        assert mod_slack.post_blocks.await_count == 1  # cooldown holds the retry
+
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        for _ in range(3):
+            response, _ = await _send(app)
+            assert response.status_code == 403
+        assert mod_slack.post_blocks.await_count == 3  # the uncertain post still counted
         mod_slack.update_message.assert_awaited_once()
         assert mod_slack.update_message.call_args.kwargs["ts"] == "1.3"
 

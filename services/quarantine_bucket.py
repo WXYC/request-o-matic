@@ -1,7 +1,8 @@
-"""Per-fingerprint rate limit for the moderators-channel quarantine (WXYC/request-o-matic#292).
+"""Per-key rate limit for the moderators-channel quarantine (WXYC/request-o-matic#292).
 
-Each fingerprint gets ``QUARANTINE_POSTS_PER_HOUR`` posts in a rolling window; the rest collapse
-into one counter line the caller edits in place. State is in-process: a restart letting a few
+Each key (the account for a user-level ban, the fingerprint otherwise) gets
+``QUARANTINE_POSTS_PER_HOUR`` posts in a rolling window; the rest collapse into one counter line
+the caller edits in place. State is in-process: a restart letting a few
 more through is an accepted cost, and a rate bucket does not justify a shared cache.
 """
 
@@ -10,18 +11,21 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any
 
 QUARANTINE_POSTS_PER_HOUR = 3
 QUARANTINE_WINDOW_SECONDS = 3600
-#: Minimum gap between Slack calls a key may cause beyond its first post: counter edits, and a
-#: retry after a failed post. Caps one spammer at 120 such calls an hour, well inside
-#: ``chat.update``'s Tier 3 limit, while a moderator's counter is never more than 30 s stale.
+#: Minimum gap between Slack calls a key may cause beyond its first posts: counter edits, and a
+#: retry after a failed post. Caps one key at 120 such calls an hour, well inside
+#: ``chat.update``'s Tier 3 limit. Edits happen only when another banned message arrives, so
+#: after a burst ends the counter can understate the withheld count until the next one.
 QUARANTINE_SLACK_COOLDOWN_SECONDS = 30
 
 
-@dataclass
-class _Post:
+@dataclass(eq=False)
+class QuarantineSlot:
+    """One reserved post. :meth:`QuarantineBucket.admit` hands it out; the caller settles it."""
+
     at: float
     ts: str | None = None
     blocks: list[dict[str, Any]] | None = None
@@ -29,16 +33,17 @@ class _Post:
 
 @dataclass
 class _State:
-    posts: list[_Post] = field(default_factory=list)
+    posts: list[QuarantineSlot] = field(default_factory=list)
     suppressed_at: list[float] = field(default_factory=list)
     post_after: float = float("-inf")
     edit_after: float = float("-inf")
 
 
 class QuarantineBucket:
-    """Rolling-window post counter keyed by normalized fingerprint.
+    """Rolling-window post counter keyed by user id (user-level ban) or fingerprint.
 
-    ``now`` is injectable so tests advance time without sleeping.
+    Counter edits are throttled and driven only by incoming messages, so the rendered count can
+    lag the true withheld count after a burst ends. ``now`` is injectable so tests never sleep.
     """
 
     def __init__(self, now: Callable[[], float] = time.monotonic) -> None:
@@ -56,39 +61,44 @@ class QuarantineBucket:
             self._state[key] = state
         return state
 
-    def admit(self, key: str) -> Literal["post", "suppress"]:
-        """Decide whether this message may be posted, reserving the slot if so.
+    def admit(self, key: str) -> QuarantineSlot | None:
+        """Reserve a post slot for this message, or return None to suppress it.
 
-        The slot is taken here rather than in :meth:`record` so concurrent requests for one
-        fingerprint cannot all pass the check before any of them has posted.
+        The slot is taken here rather than in :meth:`record` so concurrent requests for one key
+        cannot all pass the check before any of them has posted. The caller settles the returned
+        handle with :meth:`record` or :meth:`release`, so two in-flight posts never swap slots.
         """
         state = self._prune(key)
         self._state[key] = state
         now = self._now()
         if len(state.posts) < QUARANTINE_POSTS_PER_HOUR and now >= state.post_after:
-            state.posts.append(_Post(at=now))
-            return "post"
+            slot = QuarantineSlot(at=now)
+            state.posts.append(slot)
+            return slot
         state.suppressed_at.append(now)
-        return "suppress"
+        return None
 
-    def release(self, key: str) -> None:
-        """Give back the slot of a post that failed, and hold further posts for a cooldown.
+    def cool_down(self, key: str) -> None:
+        """Hold this key's next post for ``QUARANTINE_SLACK_COOLDOWN_SECONDS``.
 
-        A failed post is not a post, so it must not count toward the cap; the cooldown is what
-        stops a broken channel turning every banned message into a failing Slack call.
+        Used alone when delivery is uncertain (a timeout): the slot stays spent, since Slack may
+        have posted it. The cooldown stops a broken channel turning every banned message into a
+        failing Slack call.
         """
         state = self._prune(key)
-        unrecorded = [p for p in state.posts if p.ts is None]
-        if unrecorded:
-            state.posts.remove(unrecorded[-1])
         state.post_after = self._now() + QUARANTINE_SLACK_COOLDOWN_SECONDS
         self._state[key] = state
 
-    def record(self, key: str, *, ts: str, blocks: list[dict[str, Any]]) -> None:
+    def release(self, key: str, slot: QuarantineSlot) -> None:
+        """Give back a slot Slack definitely did not post, then :meth:`cool_down`."""
+        posts = self._prune(key).posts
+        if slot in posts:
+            posts.remove(slot)
+        self.cool_down(key)
+
+    def record(self, slot: QuarantineSlot, *, ts: str, blocks: list[dict[str, Any]]) -> None:
         """Attach the posted message's ``ts`` and blocks to the slot :meth:`admit` reserved."""
-        unrecorded = [p for p in self._prune(key).posts if p.ts is None]
-        if unrecorded:
-            unrecorded[-1].ts, unrecorded[-1].blocks = ts, blocks
+        slot.ts, slot.blocks = ts, blocks
 
     def suppressed(self, key: str) -> int:
         """Messages withheld for this key inside the current window."""
@@ -97,9 +107,10 @@ class QuarantineBucket:
     def claim_edit(self, key: str) -> tuple[str, list[dict[str, Any]]] | None:
         """``(ts, blocks)`` of the newest recorded post if a counter edit is due, else None.
 
-        At most one edit per key per ``QUARANTINE_SLACK_COOLDOWN_SECONDS``; the counter is
-        recomputed at each edit, so a skipped one loses nothing. ``chat.update`` replaces blocks
-        wholesale, so the stored blocks keep the edit from destroying the quarantined message.
+        At most one edit per key per ``QUARANTINE_SLACK_COOLDOWN_SECONDS``, and only when another
+        banned message arrives: the count is recomputed at each edit, but a burst that ends inside
+        the cooldown leaves the counter understating until the key's next message. ``chat.update``
+        replaces blocks wholesale, so the stored blocks keep the edit from destroying the post.
         """
         state = self._prune(key)
         now = self._now()

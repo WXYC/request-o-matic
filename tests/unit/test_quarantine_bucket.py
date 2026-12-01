@@ -38,10 +38,16 @@ def bucket(clock: _Clock) -> QuarantineBucket:
 
 
 def _post(bucket: QuarantineBucket, fp: str, ts: str) -> str:
-    decision = bucket.admit(fp)
-    if decision == "post":
-        bucket.record(fp, ts=ts, blocks=BLOCKS)
-    return decision
+    """Admit and, when a slot is granted, record it; returns "post" or "suppress"."""
+    slot = bucket.admit(fp)
+    if slot is None:
+        return "suppress"
+    bucket.record(slot, ts=ts, blocks=BLOCKS)
+    return "post"
+
+
+def _decision(bucket: QuarantineBucket, fp: str) -> str:
+    return "suppress" if bucket.admit(fp) is None else "post"
 
 
 def test_limits_are_three_per_hour():
@@ -60,16 +66,16 @@ def test_suppressed_counter_accumulates(bucket):
     for i in range(3):
         _post(bucket, FP_A, f"ts{i}")
     for _ in range(4):
-        assert bucket.admit(FP_A) == "suppress"
+        assert _decision(bucket, FP_A) == "suppress"
     assert bucket.suppressed(FP_A) == 4
 
 
 def test_window_rolls_forward(bucket, clock):
     for i in range(3):
         _post(bucket, FP_A, f"ts{i}")
-    assert bucket.admit(FP_A) == "suppress"
+    assert _decision(bucket, FP_A) == "suppress"
     clock.t += QUARANTINE_WINDOW_SECONDS + 1
-    assert bucket.admit(FP_A) == "post"
+    assert _decision(bucket, FP_A) == "post"
     assert bucket.suppressed(FP_A) == 0
 
 
@@ -78,17 +84,17 @@ def test_window_is_rolling_not_fixed(bucket, clock):
     clock.t += 1800
     _post(bucket, FP_A, "ts1")
     _post(bucket, FP_A, "ts2")
-    assert bucket.admit(FP_A) == "suppress"
+    assert _decision(bucket, FP_A) == "suppress"
     clock.t += 1801  # only the first post has aged out
-    assert bucket.admit(FP_A) == "post"
-    assert bucket.admit(FP_A) == "suppress"
+    assert _decision(bucket, FP_A) == "post"
+    assert _decision(bucket, FP_A) == "suppress"
 
 
 def test_fingerprints_are_independent(bucket):
     for i in range(3):
         _post(bucket, FP_A, f"ts{i}")
-    assert bucket.admit(FP_A) == "suppress"
-    assert bucket.admit(FP_B) == "post"
+    assert _decision(bucket, FP_A) == "suppress"
+    assert _decision(bucket, FP_B) == "post"
     assert bucket.suppressed(FP_B) == 0
 
 
@@ -117,35 +123,67 @@ def test_claim_edit_is_throttled_per_key(bucket, clock):
 
 
 def test_claim_edit_without_a_target_does_not_start_the_throttle(bucket):
-    bucket.admit(FP_A)  # reserved but never recorded
+    slot = bucket.admit(FP_A)  # reserved but not yet recorded
+    assert slot is not None
     assert bucket.claim_edit(FP_A) is None
-    bucket.record(FP_A, ts="ts0", blocks=BLOCKS)
+    bucket.record(slot, ts="ts0", blocks=BLOCKS)
     assert bucket.claim_edit(FP_A) == ("ts0", BLOCKS)
 
 
 def test_release_gives_the_slot_back(bucket, clock):
     for _ in range(3):
-        assert bucket.admit(FP_A) == "post"
-        bucket.release(FP_A)
+        slot = bucket.admit(FP_A)
+        assert slot is not None
+        bucket.release(FP_A, slot)
         clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
     assert [_post(bucket, FP_A, f"ts{i}") for i in range(3)] == ["post"] * 3
-    assert bucket.admit(FP_A) == "suppress"
+    assert _decision(bucket, FP_A) == "suppress"
 
 
 def test_release_starts_a_cooldown_before_the_next_post(bucket, clock):
-    assert bucket.admit(FP_A) == "post"
-    bucket.release(FP_A)
-    assert bucket.admit(FP_A) == "suppress"
+    slot = bucket.admit(FP_A)
+    assert slot is not None
+    bucket.release(FP_A, slot)
+    assert _decision(bucket, FP_A) == "suppress"
     assert bucket.suppressed(FP_A) == 1
     clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
-    assert bucket.admit(FP_A) == "post"
+    assert _decision(bucket, FP_A) == "post"
 
 
 def test_release_keeps_recorded_posts(bucket):
     _post(bucket, FP_A, "ts0")
-    bucket.admit(FP_A)
-    bucket.release(FP_A)
+    slot = bucket.admit(FP_A)
+    assert slot is not None
+    bucket.release(FP_A, slot)
     assert bucket.claim_edit(FP_A) == ("ts0", BLOCKS)
+
+
+def test_cool_down_keeps_the_slot_but_holds_the_next_post(bucket, clock):
+    """Uncertain delivery (a timeout): the slot stays spent and the next post waits."""
+    for i in range(2):
+        _post(bucket, FP_A, f"ts{i}")
+    assert bucket.admit(FP_A) is not None
+    bucket.cool_down(FP_A)
+    assert _decision(bucket, FP_A) == "suppress"
+    clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+    assert _decision(bucket, FP_A) == "suppress"  # three slots spent: the cap, not the cooldown
+    assert bucket.suppressed(FP_A) == 2
+
+
+def test_interleaved_slots_are_settled_by_handle(bucket, clock):
+    """An older success and a newer failure each settle their own slot, not the newest one."""
+    older = bucket.admit(FP_A)
+    clock.t += 5
+    newer = bucket.admit(FP_A)
+    assert older is not None and newer is not None
+
+    bucket.record(older, ts="ts-old", blocks=BLOCKS)
+    bucket.release(FP_A, newer)
+
+    assert older.ts == "ts-old" and older.at == 1000.0
+    assert bucket.claim_edit(FP_A) == ("ts-old", BLOCKS)
+    assert newer not in bucket._state[FP_A].posts
+    assert bucket._state[FP_A].posts == [older]
 
 
 def test_idle_fingerprint_state_is_dropped(bucket, clock):
