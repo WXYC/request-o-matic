@@ -75,6 +75,7 @@ from services.slack import (
     build_simple_slack_blocks,
     build_slack_blocks,
     build_slack_metadata,
+    maybe_append_unban_menu,
     with_suppressed_counter,
 )
 from services.ua_gate import (
@@ -407,7 +408,13 @@ async def _post_quarantine(
     """Post to the moderators channel and settle the slot :meth:`QuarantineBucket.admit` took."""
     try:
         try:
-            blocks = build_quarantine_blocks(message, ban_result.ban_reason, ban_result.ban_source)
+            # The overflow is part of the stored blocks, so a counter edit or a carrier restore
+            # rewrites the post with it still in place.
+            blocks = maybe_append_unban_menu(
+                build_quarantine_blocks(message, ban_result.ban_reason, ban_result.ban_source),
+                fingerprint,
+                ban_result.ban_source,
+            )
             posted_ts = await slack.post_blocks(
                 blocks, metadata=build_slack_metadata(fingerprint), channel=channel
             )

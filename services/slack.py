@@ -30,6 +30,15 @@ BAN_BUTTON_ACTION_ID = "ban_requester"
 # and nothing request-specific may ever be encoded here.
 BAN_MENU_OPTION_VALUE = "ban_requester"
 
+# action_id on the "Unban requester" overflow on a moderators-channel quarantine post
+# (request-o-matic#310). A separate element with its own action_id, never an option in the ban
+# menu: routers/slack_interactivity.py dispatches on action_id. Keep in sync with that consumer.
+UNBAN_ACTION_ID = "unban_requester"
+
+# Inert, for the same reason as BAN_MENU_OPTION_VALUE: Slack requires a ``value`` on every
+# overflow option, it is never read back, and nothing request-specific may ever be encoded here.
+UNBAN_MENU_OPTION_VALUE = "unban_requester"
+
 # Slack caps ``private_metadata`` at 3000 characters on any view payload.
 #
 # Two routers now stash state there -- the ban modal (the original consumer,
@@ -71,6 +80,43 @@ def _build_ban_menu_block() -> dict[str, Any]:
             }
         ],
     }
+
+
+def _build_unban_menu_block() -> dict[str, Any]:
+    """Build the overflow ("...") menu holding the unban action (#310)."""
+    return {
+        "type": "actions",
+        "elements": [
+            {
+                "type": "overflow",
+                "action_id": UNBAN_ACTION_ID,
+                "options": [
+                    {
+                        "text": {"type": "plain_text", "text": "Unban requester"},
+                        "value": UNBAN_MENU_OPTION_VALUE,
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def maybe_append_unban_menu(
+    blocks: list[dict[str, Any]], fingerprint: str | None, ban_source: str | None
+) -> list[dict[str, Any]]:
+    """Append the "Unban requester" actions block to a quarantine post (#310), or return
+    ``blocks`` unchanged.
+
+    The unban deletes the ``banned_fingerprints`` row for the fingerprint in the post's
+    metadata, so the menu is offered only when that can lift the ban: the fingerprint must be
+    usable (same test as :func:`build_slack_metadata`), and ``ban_source`` must not be
+    ``"user"``. An account ban is not a fingerprint row; the delete would succeed (it is
+    idempotent) and the post would claim an unban that never happened. Account bans are lifted
+    in the Backend-Service admin UI.
+    """
+    if ban_source == "user" or normalize_fingerprint(fingerprint) is None:
+        return blocks
+    return [*blocks, _build_unban_menu_block()]
 
 
 def build_slack_metadata(fingerprint: str | None) -> dict[str, Any] | None:

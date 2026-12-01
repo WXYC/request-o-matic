@@ -526,3 +526,65 @@ def test_a_suppressed_request_prunes_once(bucket, monkeypatch):
     bucket.edit_wait(FP_A)
 
     assert calls == 1
+
+
+FOOTER = {"type": "context", "elements": [{"type": "mrkdwn", "text": "unbanned"}]}
+
+
+def test_a_footer_is_part_of_the_blocks_the_next_counter_edit_rewrites(bucket):
+    _fill(bucket, FP_A, 1)
+
+    assert bucket.append_footer("ts2", FOOTER) is True
+
+    edit = bucket.claim_edit(FP_A)
+    assert edit is not None and edit.ts == "ts2"
+    assert edit.blocks == [*BLOCKS, FOOTER]
+
+
+def test_a_footer_is_part_of_the_blocks_a_carrier_restore_writes(bucket, clock):
+    _fill(bucket, FP_A, 1)
+    assert bucket.claim_edit(FP_A) is not None  # ts2 now carries the counter
+    clock.t += QUARANTINE_WINDOW_SECONDS + 1  # ts2 ages out of the window but stays a carrier
+    bucket.sweep()
+    assert bucket._state[FP_A].posts == []
+    assert bucket.append_footer("ts2", FOOTER) is True
+    new = bucket.admit(FP_A)
+    assert new is not None
+    bucket.record(new, ts="tsNew", blocks=BLOCKS)
+
+    assert _stale(bucket, FP_A, new) == [("ts2", [*BLOCKS, FOOTER])]
+
+
+def test_a_footer_is_found_under_any_key(bucket):
+    _post(bucket, FP_A, "tsA")
+    _post(bucket, FP_B, "tsB")
+
+    assert bucket.append_footer("tsB", FOOTER) is True
+
+    assert bucket._state[FP_A].posts[0].blocks == BLOCKS
+    assert bucket._state[FP_B].posts[0].blocks == [*BLOCKS, FOOTER]
+
+
+def test_a_footer_for_an_untracked_post_changes_nothing(bucket):
+    _post(bucket, FP_A, "tsA")
+
+    assert bucket.append_footer("tsUnknown", FOOTER) is False
+
+    assert bucket._state[FP_A].posts[0].blocks == BLOCKS
+
+
+def test_a_footer_does_not_alias_the_original_blocks(bucket):
+    _post(bucket, FP_A, "tsA")
+
+    bucket.append_footer("tsA", FOOTER)
+
+    assert BLOCKS == [{"type": "section", "text": {"type": "mrkdwn", "text": "*hi*"}}]
+
+
+def test_a_post_that_is_both_live_and_a_carrier_gets_one_footer(bucket):
+    _fill(bucket, FP_A, 1)
+    assert bucket.claim_edit(FP_A) is not None  # ts2 is in posts and carriers
+
+    bucket.append_footer("ts2", FOOTER)
+
+    assert bucket._state[FP_A].posts[-1].blocks == [*BLOCKS, FOOTER]
