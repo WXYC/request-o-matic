@@ -199,7 +199,7 @@ class TestBanCheckClientFailOpen:
         """A 400 from BS indicates a contract bug on our end, not a banned user.
 
         Bubble it as unavailable so the router fails open and the operator sees
-        the Sentry breadcrumb rather than silently banning every caller.
+        the breadcrumb and warning rather than silently banning every caller.
         """
 
         async def handler(request: httpx.Request) -> httpx.Response:

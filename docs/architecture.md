@@ -52,14 +52,14 @@ If Slack itself fails the endpoint returns `502` — there is no further fallbac
 
 `parsing_unavailable` covers two populations that need different operator responses, so `/request` grades the exception before logging it (`routers/request.py` `_GROQ_TRANSIENT_ERRORS`):
 
-| | Examples | Log level | Sentry |
+| | Examples | Log level | PostHog error tracking |
 |---|---|---|---|
-| **Transient** | `RateLimitError` (the free tier's 8000 TPM / 200k TPD buckets), `APITimeoutError`, `APIConnectionError`, `InternalServerError` | `WARNING` | breadcrumb only |
-| **Permanent** | `NotFoundError` (decommissioned pin), `AuthenticationError`, `PermissionDeniedError`, `BadRequestError`, and **anything unrecognized** | `ERROR` + `exc_info` | one stack-traced event naming `GROQ_MODEL` |
+| **Transient** | `RateLimitError` (the free tier's 8000 TPM / 200k TPD buckets), `APITimeoutError`, `APIConnectionError`, `InternalServerError` | `WARNING` | nothing (service log only) |
+| **Permanent** | `NotFoundError` (decommissioned pin), `AuthenticationError`, `PermissionDeniedError`, `BadRequestError`, and **anything unrecognized** | `ERROR` + `exc_info` | one stack-traced `$exception` event naming `GROQ_MODEL` |
 
 The allowlist enumerates the *transient* errors so an unanticipated exception type grades as permanent and fails loud. `services/parser.py` logs at `WARNING` and re-raises rather than deciding severity itself; both callers (`/request` here, `/parse` via its status-code mapping) set it explicitly.
 
-This matters because Sentry's `LoggingIntegration` is auto-enabled with `event_level=ERROR` — `ERROR` is what becomes an alertable event, and before the split a routine 429 produced the same signal as a pin that will never work again.
+This matters because `ERROR` is what becomes an alertable event, and before the split a routine 429 produced the same signal as a pin that will never work again. `main.py` calls wxyc-fastapi's `init_error_tracking`, which puts a `PosthogErrorsHandler` on the root logger: every record at `ERROR` or above becomes a PostHog `$exception` event in the Services project, and nothing below `ERROR` is sent. A record with `exc_info` goes through the SDK's `capture_exception`, so the event carries the real exception type and stack trace; one without becomes a synthesized type-less `Message` event fingerprinted on the logger and the unformatted log template. The page itself is the Services project's alert on new and reopened error-tracking issues (WXYC/Backend-Service#3393), so a dead pin opens a new issue and alerts once. `POSTHOG_ERRORS_API_KEY` must be set for any of this to send; unset, error tracking is off and only the service log remains. `tests/unit/test_groq_failure_alerting.py` drives the real handler to pin both halves: permanent failures send one stack-traced event, transient ones send nothing.
 
 ### Detecting a dead model pin
 
@@ -91,8 +91,8 @@ Three independent detectors, deliberately at different latencies, because the in
 - `services/moderator_client.py` - HTTP client for Backend-Service's `/internal/slack-ban-moderators` roster (BS#2045). Structural mirror of `ban_admin_client.py` except for timeouts, which are cut to 1.5s (read) and 2.5s (write) because every call runs inside a Slack deadline (#240).
 - `routers/slack_interactivity.py` - `POST /slack/interactivity`: the Slack app's single interactivity Request URL. Channel-agnostic by construction -- it reads `channel` from the payload and never compares it to `SLACK_CHANNEL_ID`, so it serves a menu posted in any channel the bot is in. Dispatches the ban menu's `block_actions` (open modal) and both `view_submission` callbacks -- the ban modal (authorize, ban, ack, edit) (#152) and the moderator roster save (#240).
 - `routers/slack_commands.py` - `POST /slack/commands`: handles `/request-mods`, opening the moderator picker. Every refusal is a 200 with an ephemeral JSON body rather than a `chat.postEphemeral` call, so a deploy without `SLACK_BOT_TOKEN` refuses visibly instead of silently (#240).
-- `core/dependencies.py` - FastAPI dependency injection (HTTP client, Groq, Slack, PostHog). Sentry, telemetry, cache stats, and PostHog client construction live in [`wxyc-fastapi`](https://github.com/WXYC/wxyc-fastapi); `core/dependencies.get_posthog_client` only wraps the shared singleton with the rom-side `enable_telemetry` flag.
-- `core/groq_tracing.py` - Breadcrumb instrumentation for Groq parse calls: an `install_groq_retry_breadcrumbs()` filter on the `groq._base_client` logger that converts the SDK's silent 429-retry log lines into structured `groq.retry` breadcrumbs. Installed once from `main.py` after `init_sentry`. Each breadcrumb call site also calls wxyc-fastapi's PostHog-only `add_breadcrumb` (same category/message) beside the `sentry_sdk` one; the Sentry calls go with the Sentry-removal leaf (#302).
+- `core/dependencies.py` - FastAPI dependency injection (HTTP client, Groq, Slack, PostHog). PostHog error tracking, telemetry, cache stats, and PostHog client construction live in [`wxyc-fastapi`](https://github.com/WXYC/wxyc-fastapi); `core/dependencies.get_posthog_client` only wraps the shared singleton with the rom-side `enable_telemetry` flag.
+- `core/groq_tracing.py` - Breadcrumb instrumentation for Groq parse calls: an `install_groq_retry_breadcrumbs()` filter on the `groq._base_client` logger that converts the SDK's silent 429-retry log lines into `groq.retry` breadcrumbs through wxyc-fastapi's `add_breadcrumb`. Installed once from `main.py`. The breadcrumb is a `breadcrumb.groq.retry` tag on the request's PostHog context, so it rides on any `$exception` event the same request captures; it records the message only (which already names the path and the delay), not structured data.
 - `config/settings.py` - Pydantic Settings configuration
 
 ## Discogs Cache (Optional)

@@ -81,15 +81,14 @@ class Settings(BaseSettings):
     posthog_api_key: str | None = Field(None, description="PostHog API key for telemetry")
     posthog_host: str = Field(default="https://us.i.posthog.com", description="PostHog host URL")
 
-    # Sentry Configuration
-    sentry_dsn: str | None = Field(None, description="Sentry DSN for error tracking")
+    # Deployment environment (error-tracking `environment` property)
     deployment_environment: str = Field(
         default="local",
         validation_alias=AliasChoices("DEPLOYMENT_ENVIRONMENT", "RAILWAY_ENVIRONMENT_NAME"),
         description=(
-            "Deployment environment label sent to Sentry. Defaults to RAILWAY_ENVIRONMENT_NAME "
-            "(set automatically by Railway), then falls back to 'local'. Set DEPLOYMENT_ENVIRONMENT "
-            "to override."
+            "Deployment environment label sent with PostHog error events. Defaults to "
+            "RAILWAY_ENVIRONMENT_NAME (set automatically by Railway), then falls back to 'local'. "
+            "Set DEPLOYMENT_ENVIRONMENT to override."
         ),
     )
 

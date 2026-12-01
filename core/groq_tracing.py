@@ -3,8 +3,9 @@
 ``install_groq_retry_breadcrumbs`` installs a logging.Filter on the
 ``groq._base_client`` logger that converts ``Retrying request to <path>
 in <n> seconds`` log lines into structured breadcrumbs (category
-``groq.retry``). This surfaces retry cadence on captured events even
-when the surrounding trace is unsampled.
+``groq.retry``) through wxyc-fastapi's PostHog ``add_breadcrumb``. The
+breadcrumb is a tag on the request's PostHog context, so the retry cadence
+rides on any ``$exception`` event the same request goes on to capture.
 """
 
 from __future__ import annotations
@@ -12,7 +13,6 @@ from __future__ import annotations
 import logging
 import re
 
-import sentry_sdk
 from wxyc_fastapi.observability import add_breadcrumb
 
 logger = logging.getLogger(__name__)
@@ -25,7 +25,7 @@ _RETRY_LOG_RE = re.compile(r"Retrying request to (\S+) in ([\d.]+) seconds")
 
 
 class _GroqRetryBreadcrumbFilter(logging.Filter):
-    """logging.Filter that emits a Sentry breadcrumb for each retry log.
+    """logging.Filter that emits a ``groq.retry`` breadcrumb for each retry log.
 
     The filter never suppresses records (``filter()`` always returns ``True``);
     it's a side-effecting hook, not a gate.
@@ -38,15 +38,8 @@ class _GroqRetryBreadcrumbFilter(logging.Filter):
             return True
 
         try:
-            sentry_sdk.add_breadcrumb(
-                category="groq.retry",
-                message=message,
-                level="warning",
-                data={
-                    "path": match.group(1),
-                    "retry_in_seconds": float(match.group(2)),
-                },
-            )
+            # The message already names the path and the delay; PostHog's
+            # breadcrumb records only the message, not structured data.
             add_breadcrumb(category="groq.retry", message=message)
         except Exception:
             # Breadcrumb emission must never break logging itself.

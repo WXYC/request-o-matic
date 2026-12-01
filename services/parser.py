@@ -542,9 +542,9 @@ async def parse_request(message: str, client: AsyncGroq) -> ParsedRequest:
         return parsed_request
 
     # Both handlers log at WARNING and re-raise: whether a failure is worth
-    # alerting on is the caller's policy, not the parser's. Sentry's
-    # LoggingIntegration promotes ERROR to an event, so logging it here
-    # minted one for every failure alike -- a routine free-tier 429 became
+    # alerting on is the caller's policy, not the parser's. The PostHog error
+    # handler (wxyc-fastapi) turns ERROR into an event, and logging at ERROR
+    # here once minted one for every failure alike -- a routine free-tier 429 became
     # indistinguishable from the decommissioned model pin that degraded the
     # service for hours on 2026-08-17. `/request` now grades the exception
     # (routers/request.py `_GROQ_TRANSIENT_ERRORS`) and `/parse` maps it to a

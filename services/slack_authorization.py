@@ -24,7 +24,6 @@ from __future__ import annotations
 import logging
 from typing import NamedTuple
 
-import sentry_sdk
 from wxyc_fastapi.observability import add_breadcrumb
 
 from services.moderator_client import ModeratorClient, ModeratorClientError
@@ -174,14 +173,8 @@ async def resolve_authorized_users(
         )
         # The ordinary denial one frame up already leaves a breadcrumb, so
         # without this the *degraded* case -- the one where a refusal may be
-        # wrong -- would be the only one with no Sentry signal to correlate it
-        # against the outage that caused it.
-        sentry_sdk.add_breadcrumb(
-            category="slack_ban",
-            level="warning",
-            message="Moderator roster unavailable; authorized set degraded to the env allowlist",
-            data={"environment_entries": len(environment)},
-        )
+        # wrong -- would be the only one with no error-tracking signal to
+        # correlate it against the outage that caused it.
         add_breadcrumb(
             category="slack_ban",
             message="Moderator roster unavailable; authorized set degraded to the env allowlist",

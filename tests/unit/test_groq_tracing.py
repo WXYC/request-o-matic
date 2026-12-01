@@ -17,8 +17,9 @@ class TestGroqRetryBreadcrumbs:
     """The Groq SDK silently retries 429/5xx via `time.sleep` inside
     `_base_client`. Each retry emits a log line ``Retrying request to
     <path> in <n> seconds``. We install a logging.Filter on that logger to
-    turn those lines into structured Sentry breadcrumbs so the retry cadence
-    shows up on captured events even if the surrounding trace is dropped."""
+    turn those lines into `groq.retry` breadcrumbs (wxyc-fastapi's PostHog
+    `add_breadcrumb`) so the retry cadence rides on any `$exception` event the
+    same request goes on to capture."""
 
     @pytest.fixture(autouse=True)
     def _clean_filters(self):
@@ -63,22 +64,9 @@ class TestGroqRetryBreadcrumbs:
         count = sum(1 for f in groq_logger.filters if isinstance(f, _GroqRetryBreadcrumbFilter))
         assert count == 1
 
-    def test_retry_log_emits_breadcrumb_with_structured_data(self):
-        from core.groq_tracing import install_groq_retry_breadcrumbs
-
-        install_groq_retry_breadcrumbs()
-        groq_logger = logging.getLogger("groq._base_client")
-
-        with patch("core.groq_tracing.sentry_sdk.add_breadcrumb") as mock_add:
-            groq_logger.info("Retrying request to /openai/v1/chat/completions in 8.000000 seconds")
-
-        mock_add.assert_called_once()
-        kwargs = mock_add.call_args.kwargs
-        assert kwargs["category"] == "groq.retry"
-        assert kwargs["data"]["path"] == "/openai/v1/chat/completions"
-        assert kwargs["data"]["retry_in_seconds"] == 8.0
-
-    def test_retry_log_also_emits_posthog_breadcrumb(self):
+    def test_retry_log_emits_breadcrumb_carrying_path_and_delay(self):
+        """PostHog's `add_breadcrumb` records only the message, so the message
+        itself must carry the retried path and the backoff."""
         from core.groq_tracing import install_groq_retry_breadcrumbs
 
         install_groq_retry_breadcrumbs()
@@ -95,7 +83,7 @@ class TestGroqRetryBreadcrumbs:
         install_groq_retry_breadcrumbs()
         groq_logger = logging.getLogger("groq._base_client")
 
-        with patch("core.groq_tracing.sentry_sdk.add_breadcrumb") as mock_add:
+        with patch("core.groq_tracing.add_breadcrumb") as mock_add:
             groq_logger.info("Request to /openai/v1/chat/completions succeeded")
             groq_logger.debug("Some other diagnostic message")
 
@@ -119,8 +107,8 @@ class TestGroqRetryBreadcrumbs:
         assert f.filter(record) is True
 
     def test_breadcrumb_emission_failure_does_not_break_logging(self):
-        """If Sentry isn't initialized or `add_breadcrumb` raises for any
-        reason, the log record must still propagate normally."""
+        """If `add_breadcrumb` raises for any reason, the log record must still
+        propagate normally."""
         from core.groq_tracing import _GroqRetryBreadcrumbFilter
 
         f = _GroqRetryBreadcrumbFilter()
@@ -134,7 +122,7 @@ class TestGroqRetryBreadcrumbs:
             exc_info=None,
         )
         with patch(
-            "core.groq_tracing.sentry_sdk.add_breadcrumb",
-            side_effect=RuntimeError("sentry not ready"),
+            "core.groq_tracing.add_breadcrumb",
+            side_effect=RuntimeError("posthog not ready"),
         ):
             assert f.filter(record) is True

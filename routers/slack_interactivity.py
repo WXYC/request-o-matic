@@ -58,7 +58,6 @@ from typing import Any
 from urllib.parse import parse_qs
 
 import httpx
-import sentry_sdk
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from wxyc_fastapi.observability import add_breadcrumb
@@ -467,16 +466,11 @@ async def _handle_moderator_view_submission(
         logger.warning(
             "slack_interactivity: unauthorized moderator-roster save by user=%s", user_id
         )
-        sentry_sdk.add_breadcrumb(
-            # Not "slack_ban": category is what Sentry indexes and groups by,
-            # and it cannot be re-bucketed retroactively. Roster edits and bans
-            # are different events with different operators and blast radii.
-            category="slack_moderators",
-            level="warning",
-            message="Unauthorized moderator-roster save via Slack interactivity",
-            data={"user_id": user_id},
-        )
         add_breadcrumb(
+            # Not "slack_ban": the category becomes the tag key
+            # (`breadcrumb.<category>`), and a tag cannot be re-bucketed
+            # retroactively. Roster edits and bans are different events with
+            # different operators and blast radii.
             category="slack_moderators",
             message="Unauthorized moderator-roster save via Slack interactivity",
         )
@@ -617,12 +611,6 @@ async def _handle_ban_view_submission(
     )
     if not is_authorized_slack_user_in(user_id, authorized.users):
         logger.warning("slack_interactivity: unauthorized ban attempt by user=%s", user_id)
-        sentry_sdk.add_breadcrumb(
-            category="slack_ban",
-            level="warning",
-            message="Unauthorized ban attempt via Slack interactivity",
-            data={"user_id": user_id},
-        )
         add_breadcrumb(
             category="slack_ban", message="Unauthorized ban attempt via Slack interactivity"
         )
