@@ -973,3 +973,115 @@ class TestCounterBelongsToOnePost:
         await _settle()
 
         assert landed == ["…and 1 more this hour", "…and 2 more this hour"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        [SlackPostError("not_in_channel"), httpx.ReadTimeout("read timed out")],
+        ids=["release", "cool_down"],
+    )
+    async def test_withheld_count_lands_on_the_previous_post_when_the_newest_fails(
+        self, make_app, mod_slack, failure
+    ):
+        """Messages withheld while the newest post was in flight are not lost when it fails."""
+        gate = asyncio.Event()
+        ready = ["170000.001", "170000.002"]
+
+        async def third_fails(*_args, **_kwargs):
+            if ready:
+                return ready.pop(0)
+            await gate.wait()
+            raise failure
+
+        mod_slack.post_blocks.side_effect = third_fails
+        app = make_app()
+        for _ in range(5):  # post, post, post (in flight), then two suppressions
+            await _send(app)
+        mod_slack.update_message.assert_not_awaited()
+
+        gate.set()
+        await _settle()
+
+        mod_slack.update_message.assert_awaited_once()
+        kwargs = mod_slack.update_message.call_args.kwargs
+        assert kwargs["ts"] == "170000.002"
+        assert kwargs["blocks"][-1]["elements"][-1]["text"].endswith("and 2 more this hour")
+
+    @pytest.mark.asyncio
+    async def test_a_carrier_that_aged_out_is_restored_when_a_new_post_takes_over(
+        self, make_app, mod_slack, clock
+    ):
+        app = make_app()
+        for _ in range(4):  # three posts, then one suppression rendered on the third
+            await _send(app)
+        assert mod_slack.update_message.call_args.kwargs["ts"] == "170000.003"
+        clock.t += QUARANTINE_WINDOW_SECONDS + 1  # the window rolls past every post
+        await _send(app)  # a fourth post takes over
+
+        shown = _rendered_blocks(mod_slack)
+        assert _counter_lines(shown["170000.003"]) == 0
+        assert sum(_counter_lines(b) for b in shown.values()) == 0
+
+
+class TestTrailingEditErrors:
+    """The trailing edit's own bookkeeping never escapes its unawaited task."""
+
+    @pytest.mark.asyncio
+    async def test_an_error_claiming_the_trailing_edit_is_logged_at_warning(
+        self, make_app, bucket, clock, sleeper, caplog, monkeypatch
+    ):
+        app = make_app()
+        for _ in range(5):  # the fifth suppression is throttled: a trailing edit sleeps
+            await _send(app)
+        tasks = list(request_module._quarantine_tasks)
+        assert len(tasks) == 1
+
+        def boom(_key):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(bucket, "claim_edit", boom)
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        with caplog.at_level(logging.WARNING, logger="routers.request"):
+            sleeper.wake()
+            await _settle()
+
+        assert tasks[0].done() and tasks[0].exception() is None
+        records = [r for r in caplog.records if "Quarantine edit failed" in r.getMessage()]
+        assert [r.levelno for r in records] == [logging.WARNING]
+        assert "RuntimeError: boom" in records[0].getMessage()
+
+
+class TestDrainQuarantineTasks:
+    """Shutdown lets in-flight Slack work finish briefly, then cancels what is left."""
+
+    @pytest.mark.asyncio
+    async def test_a_task_that_finishes_inside_the_wait_is_not_cancelled(self):
+        finished = []
+
+        async def quick():
+            for _ in range(3):
+                await asyncio.sleep(0)
+            finished.append(True)
+
+        request_module._spawn_quarantine_task(quick())
+
+        await request_module.drain_quarantine_tasks(timeout=5.0)
+
+        assert finished == [True]
+        assert request_module._quarantine_tasks == set()
+
+    @pytest.mark.asyncio
+    async def test_a_sleeping_trailing_edit_is_cancelled_when_the_wait_ends(
+        self, make_app, mod_slack, sleeper
+    ):
+        app = make_app()
+        for _ in range(5):
+            await _send(app)
+        tasks = list(request_module._quarantine_tasks)
+        assert len(tasks) == 1 and sleeper.delays  # asleep in its cooldown
+
+        await request_module.drain_quarantine_tasks(timeout=0)
+
+        assert tasks[0].cancelled()
+        assert request_module._quarantine_tasks == set()
+        assert mod_slack.update_message.await_count == 1  # the trailing edit never ran

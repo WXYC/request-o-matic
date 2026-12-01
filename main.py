@@ -21,6 +21,7 @@ from core.logging import setup_logging
 from routers.admin import router as admin_router
 from routers.health import build_readiness_router
 from routers.parse import router as parse_router
+from routers.request import drain_quarantine_tasks
 from routers.request import router as request_router
 from routers.slack_commands import router as slack_commands_router
 from routers.slack_interactivity import router as slack_interactivity_router
@@ -68,6 +69,8 @@ async def lifespan(app: FastAPI):
     # Shutdown
     logger.info("Shutting down application")
     shutdown_posthog()
+    # Quarantine Slack work runs in background tasks on the shared client: let it finish first.
+    await drain_quarantine_tasks()
     await close_http_client()
     logger.info("All services shut down")
 
