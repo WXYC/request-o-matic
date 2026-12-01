@@ -84,7 +84,8 @@ class QuarantineBucket:
     def cool_down(self, key: str, slot: QuarantineSlot | None = None) -> None:
         """Hold this key's next post for ``QUARANTINE_SLACK_COOLDOWN_SECONDS``.
 
-        Called with ``slot`` when delivery is uncertain (a timeout): the slot stays spent, since
+        Called with ``slot`` when delivery is uncertain (a timeout, an undecodable response, a
+        cancellation): the slot stays spent, since
         Slack may have posted it, but is marked abandoned so :meth:`claim_edit` moves on to the
         newest post that has a ``ts``. The cooldown stops a broken channel turning every banned
         message into a failing Slack call.
@@ -96,7 +97,11 @@ class QuarantineBucket:
         self._state[key] = state
 
     def release(self, key: str, slot: QuarantineSlot) -> None:
-        """Give back a slot Slack definitely did not post, then :meth:`cool_down`."""
+        """Give back a slot Slack definitely did not post, then :meth:`cool_down`.
+
+        For errors that prove nothing was posted: Slack's ``ok:false``, a failed connection, or
+        an HTTP error status.
+        """
         posts = self._prune(key).posts
         if slot in posts:
             posts.remove(slot)

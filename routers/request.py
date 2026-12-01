@@ -247,8 +247,10 @@ async def _quarantine_banned_message(
             posted_ts = await slack.post_blocks(
                 blocks, metadata=build_slack_metadata(fingerprint), channel=channel
             )
-        except SlackPostError:
-            bucket.release(key, slot)  # Slack said ok:false, so nothing was posted
+        except (SlackPostError, httpx.ConnectError, httpx.HTTPStatusError):
+            # Proof nothing was posted: Slack said ok:false, the connection never opened, or
+            # Slack answered with an HTTP error status. Give the slot back.
+            bucket.release(key, slot)
             raise
         except BaseException:
             # A timeout may follow delivery, and a cancellation (shutdown, client disconnect)

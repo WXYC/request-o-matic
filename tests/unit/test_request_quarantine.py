@@ -39,6 +39,7 @@ OTHER_FINGERPRINT = "22222222-2222-4222-8222-222222222222"
 MESSAGE = "i know where you live, juana molina"
 HEADERS = {"X-Device-Fingerprint": FINGERPRINT}
 SLACK_SECTION_LIMIT = 3000
+_SLACK_REQUEST = httpx.Request("POST", "https://slack.com/api/chat.postMessage")
 
 
 class _Clock:
@@ -452,16 +453,55 @@ class TestQuarantineHardening:
         assert mod_slack.update_message.call_args.kwargs["ts"] == "1.3"
 
     @pytest.mark.asyncio
-    async def test_cancelled_post_settles_its_slot_as_uncertain(self, mod_slack, bucket):
-        """A cancellation mid-post must not leave an in-flight slot that blocks counter edits."""
-        mod_slack.post_blocks.side_effect = asyncio.CancelledError
-        with pytest.raises(asyncio.CancelledError):
-            await _quarantine_banned_message(
-                MESSAGE, _banned(), FINGERPRINT, slack=mod_slack, bucket=bucket, channel="C1"
-            )
+    @pytest.mark.parametrize(
+        ("error", "released"),
+        [
+            (SlackPostError("not_in_channel"), True),
+            (httpx.ConnectError("connection refused"), True),
+            (
+                httpx.HTTPStatusError(
+                    "429 Too Many Requests",
+                    request=_SLACK_REQUEST,
+                    response=httpx.Response(429, request=_SLACK_REQUEST),
+                ),
+                True,
+            ),
+            (httpx.ReadTimeout("read timed out"), False),
+            (ValueError("Expecting value"), False),
+            (asyncio.CancelledError(), False),
+        ],
+        ids=[
+            "slack_refused",
+            "connect_error",
+            "http_429",
+            "read_timeout",
+            "json_decode",
+            "cancelled",
+        ],
+    )
+    async def test_failed_post_frees_its_slot_only_when_nothing_was_posted(
+        self, mod_slack, bucket, error, released
+    ):
+        """Errors that prove nothing was posted free the slot; uncertain ones keep it spent.
 
-        [slot] = bucket._state[FINGERPRINT].posts
-        assert slot.abandoned and slot.ts is None
+        Either way the slot never looks in flight afterwards, and the key cools down.
+        """
+        mod_slack.post_blocks.side_effect = error
+        call = _quarantine_banned_message(
+            MESSAGE, _banned(), FINGERPRINT, slack=mod_slack, bucket=bucket, channel="C1"
+        )
+        if isinstance(error, asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError):
+                await call
+        else:
+            assert await call is False
+
+        posts = bucket._state[FINGERPRINT].posts
+        if released:
+            assert posts == []
+        else:
+            [slot] = posts
+            assert slot.abandoned and slot.ts is None
         assert bucket.admit(FINGERPRINT) is None  # the cooldown holds the next post
 
     @pytest.mark.asyncio
