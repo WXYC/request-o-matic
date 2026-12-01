@@ -52,16 +52,17 @@ The gate is `scripts/nlp_nightly_gate.py`, and it makes two decisions:
    | Watched | Why |
    |---|---|
    | `services/parser.py` | The prompt, the model pin, and `parse_request()` itself |
+   | `services/llm/*` | The parser's LLM backends, once the call moves out of `services/parser.py` (the parser-provider seam) |
    | `core/groq_tracing.py` | Groq retry breadcrumb wiring |
    | `tests/scenarios.py` | The shared assertion corpus |
    | `tests/integration/test_integration.py` | The suite itself |
    | `tests/conftest.py`, `tests/integration/conftest.py` | The fixtures the job leans on (`TEST_ENV`, autouse `local_server`) |
-   | `core/dependencies.py`, `config/settings.py` | Groq client construction and config — but **only when the diff mentions `groq`**; see below |
+   | `core/dependencies.py`, `config/settings.py` | Parser LLM client construction and config — but **only when the diff mentions `groq`, `parser_backend` or `gemini`**; see below |
    | `.github/workflows/nlp-nightly.yml`, `scripts/nlp_nightly_gate.py` | A broken trigger gets caught by the run it triggers |
 
 The baseline comes from a marker artifact (`nlp-green-sha`, 90-day retention) that only a **passing** suite uploads; the gate reads the commit from the artifact's `workflow_run.head_sha` metadata. It is deliberately not "the head SHA of the last successful workflow run", because both cron entries fire every night and the one that is not tonight's exits green having validated nothing. A run-conclusion baseline would let that decoy advance the baseline to `HEAD` — and under EST the decoy fires an *hour before* the real entry, so the real run would diff `HEAD` against `HEAD` and skip. The suite would never run between November and March, with every job green while it happened.
 
-Two files are watched by keyword rather than wholesale (`KEYWORD_WATCHED`). `core/dependencies.py` also builds the LML, PostHog, and ban clients, and `config/settings.py` carries Slack/LML/PostHog/ban config; over the 120 days before this was written they changed on 10 days, of which exactly one touched a Groq line. Watching them whole would have spent the shared TPM bucket on ban-roster and LML work about half the nights the gate fired. They now trigger only when the diff's own `+`/`-` lines mention `groq`.
+Two files are watched by keyword rather than wholesale (`KEYWORD_WATCHED`). `core/dependencies.py` also builds the LML, PostHog, and ban clients, and `config/settings.py` carries Slack/LML/PostHog/ban config; over the 120 days before this was written they changed on 10 days, of which exactly one touched a Groq line. Watching them whole would have spent the shared TPM bucket on ban-roster and LML work about half the nights the gate fired. They now trigger only when the diff's own `+`/`-` lines mention one of the parser-LLM keywords: `groq`, `parser_backend` (the backend selector and its dependency) or `gemini` (a second provider's key and client). Matching is a case-insensitive substring, not a regex, so a provider-specific setting must contain its keyword in its name (`gemini_api_key`, not `google_api_key`).
 
 `routers/parse.py` is deliberately *not* watched. It looks like NLP surface, but `TestParserIntegration` calls `parse_request()` directly and never routes through `/parse`, so a live run could not validate a change there — `tests/unit/test_parse_router.py` covers it instead.
 
