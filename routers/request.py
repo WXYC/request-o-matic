@@ -220,15 +220,18 @@ async def _quarantine_banned_message(
     Returns True only when a new post was made. Never raises: an exception escaping the
     ban branch would turn the shadow-ban 403 into a 500 and tell the listener the backend
     is doing extra work. Raw text only -- no parse, no LML -- so quarantined traffic costs
-    no Groq quota. ``fingerprint`` is the caller's normalized header; a user-level ban
-    without one is bucketed by user id instead.
+    no Groq quota. ``fingerprint`` is the caller's normalized header and always rides in the
+    metadata; the rate-limit key is the user id for a user-level ban, so rotating the device
+    header cannot buy a fresh bucket, and the fingerprint otherwise. Failures log at WARNING:
+    ERROR would become a PostHog ``$exception`` against a small daily cap.
     """
     try:
-        key = fingerprint or ban_result.user_id
+        user_ban = ban_result.ban_source == "user" and ban_result.user_id
+        key = (ban_result.user_id if user_ban else fingerprint) or ban_result.user_id
         if not channel or slack is None or not key:
             return False
         if bucket.admit(key) == "suppress":
-            target = bucket.edit_target(key)
+            target = bucket.claim_edit(key)
             if target is not None:
                 ts, blocks = target
                 await slack.update_message(
@@ -238,16 +241,20 @@ async def _quarantine_banned_message(
                 )
             return False
         blocks = build_quarantine_blocks(message, ban_result.ban_reason, ban_result.ban_source)
-        posted_ts = await slack.post_blocks(
-            blocks, metadata=build_slack_metadata(fingerprint), channel=channel
-        )
+        try:
+            posted_ts = await slack.post_blocks(
+                blocks, metadata=build_slack_metadata(fingerprint), channel=channel
+            )
+        except Exception:
+            bucket.release(key)
+            raise
         if posted_ts:
             bucket.record(key, ts=posted_ts, blocks=blocks)
         return True
     except Exception as exc:
         # str(exc) rather than a bare message: SlackPostError names the channel on
         # not_in_channel, which is the diagnosable failure (the bot was never /invited).
-        logger.error("Quarantine post failed (%s: %s)", type(exc).__name__, exc)
+        logger.warning("Quarantine post failed (%s: %s)", type(exc).__name__, exc)
         return False
 
 
