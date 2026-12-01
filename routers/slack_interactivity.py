@@ -84,6 +84,7 @@ from services.slack import (
     MAX_PRIVATE_METADATA_LEN,
     SLACK_METADATA_EVENT_TYPE,
     UNBAN_ACTION_ID,
+    strip_unban_menu,
 )
 from services.slack_authorization import is_authorized_slack_user_in, resolve_authorized_users
 
@@ -281,7 +282,7 @@ def _require_ban_client(ban_client: BanAdminClient | None) -> BanAdminClient:
 def _build_unban_footer_block(user_id: str) -> dict[str, Any]:
     return {
         "type": "context",
-        "elements": [{"type": "mrkdwn", "text": f"\u21a9\ufe0f Unbanned by <@{user_id}>"}],
+        "elements": [{"type": "mrkdwn", "text": f"\u21a9\ufe0f Device unbanned by <@{user_id}>"}],
     }
 
 
@@ -351,7 +352,13 @@ async def _handle_unban_click(
         )
         return Response(status_code=200)
 
-    await tell_clicker("Unbanned. Messages from this device go through again.", "unban ack")
+    # Claim only what was done: Backend-Service checks a device ban before an account ban, so
+    # a requester with both is still banned by the account.
+    await tell_clicker(
+        "Device ban lifted. If this requester also has an account ban, lift it in the "
+        "Backend-Service admin UI.",
+        "unban ack",
+    )
 
     message_ts = message.get("ts")
     blocks = message.get("blocks")
@@ -366,7 +373,9 @@ async def _handle_unban_click(
         # old blocks and can erase the footer.
         bucket.append_footer(message_ts, footer)
         await _notify_slack(
-            slack.update_message(channel=channel, ts=message_ts, blocks=[*blocks, footer]),
+            slack.update_message(
+                channel=channel, ts=message_ts, blocks=[*strip_unban_menu(blocks), footer]
+            ),
             description=f"unban footer update fingerprint={redacted}",
         )
     return Response(status_code=200)

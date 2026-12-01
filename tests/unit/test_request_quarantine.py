@@ -1291,6 +1291,16 @@ class TestUnbanOverflow:
         assert mod_slack.update_message.await_count == 1
 
     @pytest.mark.asyncio
+    async def test_a_ban_with_no_source_gets_no_unban_overflow(self, make_app, mod_slack):
+        """Only a known fingerprint ban gets the menu; an unknown source could be an account."""
+        ban = BanCheckResult(
+            banned=True, user_id=None, fingerprint=FINGERPRINT, ban_reason=None, ban_source=None
+        )
+        await _send(make_app(ban_result=ban))
+
+        assert _unban_elements(mod_slack.post_blocks.call_args.args[0]) == []
+
+    @pytest.mark.asyncio
     async def test_overflow_survives_the_counter_edit(self, make_app, mod_slack):
         app = make_app()
         for _ in range(4):

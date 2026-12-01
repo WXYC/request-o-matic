@@ -16,6 +16,7 @@ from services.slack import (
     build_slack_metadata,
     maybe_append_ban_button,
     maybe_append_unban_menu,
+    strip_unban_menu,
 )
 from tests.factories import make_library_item, make_release_metadata
 
@@ -454,14 +455,13 @@ class TestBuildSimpleSlackBlocks:
 
 
 class TestMaybeAppendUnbanMenu:
-    """maybe_append_unban_menu (#310): offered only when a fingerprint delete can lift the ban."""
+    """maybe_append_unban_menu (#310): offered only on a fingerprint-ban post (an allowlist)."""
 
     BLOCKS = [{"type": "section", "text": {"type": "mrkdwn", "text": "*hi*"}}]
     FINGERPRINT = "11111111-1111-4111-8111-111111111111"
 
-    @pytest.mark.parametrize("ban_source", ["fingerprint", None])
-    def test_appends_one_inert_overflow_for_a_usable_fingerprint(self, ban_source):
-        result = maybe_append_unban_menu(self.BLOCKS, self.FINGERPRINT, ban_source)
+    def test_appends_one_inert_overflow_for_a_usable_fingerprint(self):
+        result = maybe_append_unban_menu(self.BLOCKS, self.FINGERPRINT, "fingerprint")
 
         assert result[:-1] == self.BLOCKS
         menu = result[-1]["elements"][0]
@@ -475,11 +475,20 @@ class TestMaybeAppendUnbanMenu:
         ("fingerprint", "ban_source"),
         [
             (FINGERPRINT, "user"),
+            (FINGERPRINT, None),
+            (FINGERPRINT, "device"),
             (None, "fingerprint"),
             ("", "fingerprint"),
             ("not-a-uuid", "fingerprint"),
         ],
-        ids=["account-ban", "no-fingerprint", "empty-fingerprint", "malformed-fingerprint"],
+        ids=[
+            "account-ban",
+            "unknown-source",
+            "unrecognized-source",
+            "no-fingerprint",
+            "empty-fingerprint",
+            "malformed-fingerprint",
+        ],
     )
     def test_no_menu_when_the_unban_could_not_lift_the_ban(self, fingerprint, ban_source):
         assert maybe_append_unban_menu(self.BLOCKS, fingerprint, ban_source) == self.BLOCKS
@@ -490,3 +499,35 @@ class TestMaybeAppendUnbanMenu:
         maybe_append_unban_menu(blocks, self.FINGERPRINT, "fingerprint")
 
         assert blocks == self.BLOCKS
+
+
+class TestStripUnbanMenu:
+    """strip_unban_menu (#310): a lifted post loses its Unban control, and nothing else."""
+
+    BLOCKS = [{"type": "section", "text": {"type": "mrkdwn", "text": "*hi*"}}]
+    FINGERPRINT = "11111111-1111-4111-8111-111111111111"
+
+    def test_removes_the_unban_actions_block(self):
+        with_menu = maybe_append_unban_menu(self.BLOCKS, self.FINGERPRINT, "fingerprint")
+
+        assert strip_unban_menu(with_menu) == self.BLOCKS
+
+    def test_keeps_other_actions_and_blocks(self):
+        ban_menu = maybe_append_ban_button(self.BLOCKS, self.FINGERPRINT)[-1]
+        mixed = {
+            "type": "actions",
+            "elements": [
+                *ban_menu["elements"],
+                {"type": "overflow", "action_id": UNBAN_ACTION_ID, "options": []},
+            ],
+        }
+
+        assert strip_unban_menu([*self.BLOCKS, mixed]) == [*self.BLOCKS, ban_menu]
+
+    def test_does_not_mutate_input_blocks(self):
+        with_menu = maybe_append_unban_menu(self.BLOCKS, self.FINGERPRINT, "fingerprint")
+        snapshot = json.dumps(with_menu)
+
+        strip_unban_menu(with_menu)
+
+        assert json.dumps(with_menu) == snapshot
