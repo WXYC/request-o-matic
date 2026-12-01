@@ -1274,6 +1274,10 @@ class Reviewer(BaseModel):
         None,
         description="When the account last submitted a review; `null` if never. Optional: a server that predates it omits it. Station-only: not for any public surface, because this is an activity fact about a person; never for client telemetry (analytics properties, error breadcrumbs, logs).\n",
     )
+    reviews_beta: bool | None = Field(
+        None,
+        description="Whether the account holds the `reviews_beta` capability. Optional: a server that predates it omits it, and a client reads a missing value as false. Change it with `PUT` or `DELETE /reviews/reviewers/{id}/reviews-beta`.\n",
+    )
 
 
 class Review(BaseModel):
@@ -3140,6 +3144,14 @@ class BulkResolveResult(BaseModel):
         None,
         description="Composed external IDs for `kind: single_artist`. NULL for every other `kind`. URL construction is the consumer's job (see existing ReconciledIdentity contract).\n",
     )
+    discogs_release_id: int | None = Field(
+        None,
+        description='The Discogs release a music director pinned for this row. Set only when a manual (`md-*`) pin decides the `kind: single_artist` main row, with `method: manual` and confidence 1.0; null otherwise, including every other `kind` and every row without an `md-*` pin. It sits on the result, not on `main`, because `ReconciledIdentity` carries artist ids and is shared by other responses. Null means no pin decided the release, not "clear it": a consumer that stores the release must keep its stored value when this is null (WXYC/Backend-Service#3790).\n',
+    )
+    discogs_master_id: int | None = Field(
+        None,
+        description='The Discogs master of the release in `discogs_release_id`. Set only when a manual (`md-*`) pin decides the `kind: single_artist` main row and the pinned release belongs to a master; null otherwise, including every other `kind` and every row without an `md-*` pin. Null means no pin decided it, not "clear it": a consumer that stores the master must keep its stored value when this is null (WXYC/Backend-Service#3790).\n',
+    )
     method: IdentityMethod | None = Field(
         None,
         description="The composed top-level method LML's bulk-resolve handler picked per §3.4.1.1 (typically the strongest leg's method, or `cross_source_agreement` when Rule 2 boosted). NULL for `kind: unresolved`.\n",
@@ -3173,6 +3185,112 @@ class BulkResolveLibrariesResponse(BaseModel):
     )
     results: list[BulkResolveResult]
     cache_stats: CacheStats | None = None
+
+
+class PinnedTracklistsRequest(BaseModel):
+    legacy_release_ids: list[int] = Field(
+        ...,
+        description="`library.legacy_release_id` values (not `library.id`). Up to 1,000 per call. Order is preserved in the response.\n",
+        max_length=1000,
+        min_length=1,
+    )
+
+
+class PinnedTrack(BaseModel):
+    sequence: int = Field(..., description="The track's order within the release.")
+    position: str = Field(
+        ...,
+        description='Track position as Discogs has it ("A1", "3", …). An empty Discogs position is sent as null.\n',
+    )
+    title: str = Field(..., description="The track title.")
+    artist_credits: list[str] = Field(
+        ...,
+        description="One list per track, primary credits only (`extra = 0`); empty when the track carries none.\n",
+    )
+
+
+class ReleasePin(BaseModel):
+    discogs_release_id: int = Field(..., description="The pinned Discogs release.")
+    source: str = Field(
+        ...,
+        description="Who set the pin: `md-<user id>` for a music director, or a seed batch name such as `alex-l-2026` for a catalog import.\n",
+    )
+
+
+class ReleasePinWriteRequest(BaseModel):
+    discogs_release_id: conint(ge=1) = Field(
+        ...,
+        description="The Discogs release to pin. Must be positive (the table's CHECK) and must resolve through LML's `get_release`, so a typo cannot pin a release that does not exist.\n",
+    )
+    source: constr(pattern=r"^md-") = Field(
+        ...,
+        description="`md-<user id>`. A seed batch name is reserved for the seed scripts, so this writer can never write or overwrite a pin under a seed batch's name.\n",
+    )
+    note: str | None = Field(None, description="Optional free-text note stored with the pin.")
+
+
+class ReleasePinWriteResponse(BaseModel):
+    legacy_release_id: int = Field(
+        ..., description="Echo of the path's `library.legacy_release_id`."
+    )
+    discogs_release_id: int = Field(..., description="The pinned Discogs release.")
+    source: str = Field(..., description="The `md-*` source as written.")
+    binds: bool = Field(
+        ...,
+        description="Whether the next `/lookup` for this record, built from its own artist and title, uses the pinned release. A caller reports success only when this is `true`.\n",
+    )
+    replaced: ReleasePin = Field(
+        ...,
+        description="The pin this write replaced, as it was before the upsert, or null when the record had no pin. Backend records it in `library_discogs_release_change`.\n",
+    )
+
+
+class ReleasePinDeleteResponse(BaseModel):
+    legacy_release_id: int = Field(
+        ..., description="Echo of the path's `library.legacy_release_id`."
+    )
+    removed: ReleasePin
+
+
+class DiscogsReleaseChangeRequest(BaseModel):
+    url: str = Field(
+        ...,
+        description="A pasted Discogs release URL or a bare release id, parsed as `GET /library/releases/discogs-prefill` parses its `url`.\n",
+    )
+
+
+class DiscogsLinkProvenance(StrEnum):
+    md = "md"
+    catalog_import = "catalog_import"
+    automatic = "automatic"
+
+
+class DiscogsReleasePinProvenance(BaseModel):
+    discogs_release_id: int = Field(..., description="The linked Discogs release.")
+    source: str = Field(
+        ..., description="The raw LML pin source, or null when the record has no pin."
+    )
+    provenance: DiscogsLinkProvenance
+
+
+class DiscogsReleasePrefill(BaseModel):
+    discogs_release_id: int
+    discogs_master_id: int
+    artist_name: str
+    album_title: str
+    label: str
+    discogs_label_id: int
+    year: int = Field(..., description='Release year; Discogs\' "unknown" (0) is sent as null.')
+    discogs_artist_id: int
+    genres: list[str]
+    styles: list[str]
+    artwork_url: str = Field(
+        ..., description="The release's cover, or null (Discogs' spacer image is sent as null)."
+    )
+    track_count: int = Field(
+        ...,
+        description="Tracks on the release's tracklist. Added by WXYC/Backend-Service#3793; the other fields are already emitted.\n",
+    )
 
 
 class IdentityKind(StrEnum):
@@ -5072,6 +5190,25 @@ class BulkResolveLibrariesRequest(BaseModel):
     )
 
 
+class PinnedTracklist(BaseModel):
+    discogs_release_id: int = Field(..., description="The pinned Discogs release.")
+    source: str = Field(..., description="The override batch the pin came from.")
+    in_cache: bool = Field(
+        ...,
+        description="`false` means the pinned release is outside the Discogs cache; `tracks` is then empty and means nothing. `true` means the release is in the cache and `tracks` is its tracklist.\n",
+    )
+    tracks: list[PinnedTrack] = Field(
+        ...,
+        description="The release's tracks. Read it only when `in_cache` is `true`: `in_cache: true` with `[]` means the release has no tracks, while `in_cache: false` with `[]` says nothing about them.\n",
+    )
+
+
+class DiscogsReleaseChangeResponse(BaseModel):
+    album: AlbumDetail
+    metadata: AlbumMetadataResponse
+    pin: DiscogsReleasePinProvenance
+
+
 class LiveFsUpdateEvent(BaseModel):
     type: Literal["update"]
     payload: FlowsheetEntryResponse
@@ -5130,7 +5267,21 @@ class FlowsheetV2PaginatedResponse(BaseModel):
     )
 
 
+class PinnedTracklistsResult(BaseModel):
+    legacy_release_id: int = Field(
+        ..., description="Echo of the requested `library.legacy_release_id`."
+    )
+    pin: PinnedTracklist = Field(
+        ...,
+        description='The row\'s Discogs pin, or null when the row has none. Null only ever means "no pin": a lookup that failed answers 503 instead.\n',
+    )
+
+
 class ShowAlreadyOpenError(BaseModel):
     message: str
     code: ShowAlreadyOpenErrorCode | None = None
     details: ShowAlreadyOpenErrorDetails | None = None
+
+
+class PinnedTracklistsResponse(BaseModel):
+    results: list[PinnedTracklistsResult]
