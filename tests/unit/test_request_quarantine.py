@@ -648,27 +648,15 @@ class TestQuarantineGates:
         assert _blocked_properties(posthog)["quarantined"] is False
 
     @pytest.mark.asyncio
-    async def test_skip_slack_request_no_ops(self, make_app, mod_slack, posthog):
-        app = make_app()
-        for _ in range(4):  # past the cap, so an edit would also be due
-            response, _ = await _send(app, skip_slack=True)
-            assert response.status_code == 403
+    async def test_banned_caller_cannot_opt_out_with_skip_slack(self, make_app, mod_slack, posthog):
+        """skip_slack is caller-controlled on a public endpoint, so a banned caller sending it
+        would hide their messages from moderators. The ban branch ignores it."""
+        response, _ = await _send(make_app(), skip_slack=True)
 
-        mod_slack.post_blocks.assert_not_awaited()
-        mod_slack.update_message.assert_not_awaited()
-        assert all(
-            c.kwargs["properties"]["quarantined"] is False for c in posthog.capture.call_args_list
-        )
-
-    @pytest.mark.asyncio
-    async def test_skip_slack_does_not_spend_the_hourly_cap(self, make_app, mod_slack):
-        app = make_app()
-        for _ in range(3):
-            await _send(app, skip_slack=True)
-
-        await _send(app)
-
+        assert response.status_code == 403
         mod_slack.post_blocks.assert_awaited_once()
+        assert mod_slack.post_blocks.call_args.kwargs["channel"] == "C_MODS"
+        assert _blocked_properties(posthog)["quarantined"] is True
 
 
 class TestQuarantineOffTheResponsePath:
@@ -1105,6 +1093,27 @@ class TestDrainQuarantineTasks:
         await request_module.drain_quarantine_tasks(timeout=5.0)
 
         assert finished == [True]
+        assert request_module._quarantine_tasks == set()
+
+    @pytest.mark.asyncio
+    async def test_a_task_spawned_during_the_wait_is_waited_for_too(self):
+        finished = []
+
+        async def child():
+            for _ in range(3):
+                await asyncio.sleep(0)
+            finished.append("child")
+
+        async def parent():
+            await asyncio.sleep(0)
+            request_module._spawn_quarantine_task(child())
+            finished.append("parent")
+
+        request_module._spawn_quarantine_task(parent())
+
+        await request_module.drain_quarantine_tasks(timeout=5.0)
+
+        assert finished == ["parent", "child"]
         assert request_module._quarantine_tasks == set()
 
     @pytest.mark.asyncio

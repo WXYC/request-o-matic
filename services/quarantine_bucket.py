@@ -26,7 +26,9 @@ QUARANTINE_WINDOW_SECONDS = 3600
 #: trailing edit when the gap ends (:meth:`QuarantineBucket.begin_trailing`).
 QUARANTINE_SLACK_COOLDOWN_SECONDS = 30
 #: Every this many :meth:`QuarantineBucket.admit` calls, keys with nothing left in the window are
-#: dropped, so a key that never returns (a rotating fingerprint) does not stay in memory.
+#: dropped, so a key that never returns (a rotating fingerprint) does not stay in memory. A key
+#: still holding a counter carrier is kept, so its counter line can be restored when a newer post
+#: takes over: one small record (a ts and its blocks) per key that ever had a counter rendered.
 QUARANTINE_SWEEP_EVERY = 256
 
 

@@ -865,11 +865,11 @@ async def handle_request(
                 # (#292); the capture below reports whether it was admitted.
                 # Gated here, not in get_slack_interactivity_service: that provider also
                 # serves /slack/interactivity and /slack/commands, which moderators need
-                # whatever ENABLE_SLACK_INTEGRATION or a request's skip_slack says (#318).
+                # whatever ENABLE_SLACK_INTEGRATION says (#318). skip_slack is deliberately
+                # ignored: the caller sets it, so honoring it would let a banned listener
+                # hide their messages from moderators.
                 quarantine_channel = (
-                    settings.slack_mod_channel_id
-                    if settings.enable_slack_integration and not request.skip_slack
-                    else None
+                    settings.slack_mod_channel_id if settings.enable_slack_integration else None
                 )
                 quarantined = _quarantine_banned_message(
                     request.message,
