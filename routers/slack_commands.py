@@ -254,8 +254,8 @@ async def slack_commands(
     raw_body = await request.body()
     # errors="replace" for the same reason as the interactivity router: a
     # non-UTF-8 body is only reachable behind a valid signature, but letting it
-    # raise turns a malformed payload into a 500 whose Sentry event carries
-    # this frame's locals.
+    # raise turns a malformed payload into a 500 and a PostHog `$exception`
+    # event.
     form = parse_qs(raw_body.decode("utf-8", errors="replace"))
 
     command = _form_field(form, "command")

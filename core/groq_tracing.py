@@ -4,8 +4,12 @@
 ``groq._base_client`` logger that converts ``Retrying request to <path>
 in <n> seconds`` log lines into structured breadcrumbs (category
 ``groq.retry``) through wxyc-fastapi's PostHog ``add_breadcrumb``. The
-breadcrumb is a tag on the request's PostHog context, so the retry cadence
-rides on any ``$exception`` event the same request goes on to capture.
+breadcrumb is a single ``breadcrumb.groq.retry`` tag on the request's PostHog
+context, so each retry overwrites the last: an ``$exception`` event the same
+request goes on to capture carries the most recent retry (its path and
+backoff delay, which grows with each attempt), not the whole cadence. The full
+cadence is in the service log, which keeps every retry line. One tag rather
+than one per attempt keeps tag cardinality bounded.
 """
 
 from __future__ import annotations

@@ -63,7 +63,7 @@ async def ban(
         ``ban_reason``, ``ban_expires_at``, ``banned_by_user_id``.
     """
     # Fingerprint is a stable per-device identifier (iOS-Keychain UUID).
-    # Log only the first 8 chars so Railway/Sentry log retention doesn't act as
+    # Log only the first 8 chars so Railway log retention doesn't act as
     # a deanon vector for anyone with log access.
     logger.info(
         "ban_service.ban fingerprint=%s... reason_len=%d actor=%s expires_in=%s",

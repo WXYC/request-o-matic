@@ -619,10 +619,14 @@ async def handle_request(
             # Fail open: leave a breadcrumb on the request's PostHog context so
             # any error event it captures shows the outage, and let the request
             # proceed. The degraded_mode flag rides on the final telemetry event.
+            # The breadcrumb names a network failure by its type only, since
+            # that text can carry URLs; unchained errors carry the client's own
+            # fixed reasons ("BS returned 503").
             logger.warning("Ban check unavailable (%s); proceeding with request", exc)
+            reason = type(exc.__cause__).__name__ if exc.__cause__ is not None else str(exc)
             add_breadcrumb(
                 category="ban_check",
-                message="BS /auth/check-request-ban unavailable; failing open",
+                message=f"BS /auth/check-request-ban unavailable ({reason}); failing open",
             )
             ban_check_degraded = True
         else:

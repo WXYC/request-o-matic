@@ -18,8 +18,8 @@ class TestGroqRetryBreadcrumbs:
     `_base_client`. Each retry emits a log line ``Retrying request to
     <path> in <n> seconds``. We install a logging.Filter on that logger to
     turn those lines into `groq.retry` breadcrumbs (wxyc-fastapi's PostHog
-    `add_breadcrumb`) so the retry cadence rides on any `$exception` event the
-    same request goes on to capture."""
+    `add_breadcrumb`) so the most recent retry rides on any `$exception` event
+    the same request goes on to capture."""
 
     @pytest.fixture(autouse=True)
     def _clean_filters(self):
@@ -76,6 +76,25 @@ class TestGroqRetryBreadcrumbs:
             logging.getLogger("groq._base_client").info(message)
 
         mock_add.assert_called_once_with(category="groq.retry", message=message)
+
+    def test_event_carries_the_most_recent_retry_only(self):
+        """The breadcrumb is one `breadcrumb.groq.retry` tag, so a later retry
+        overwrites an earlier one. This pins what the docs promise: the most
+        recent retry, not the cadence (which lives in the service log)."""
+        from posthog import contexts
+
+        from core.groq_tracing import install_groq_retry_breadcrumbs
+
+        install_groq_retry_breadcrumbs()
+        groq_logger = logging.getLogger("groq._base_client")
+        last = "Retrying request to /openai/v1/chat/completions in 1.600000 seconds"
+
+        with contexts.new_context(fresh=True, capture_exceptions=False):
+            groq_logger.info("Retrying request to /openai/v1/chat/completions in 0.800000 seconds")
+            groq_logger.info(last)
+            tags = contexts.get_tags()
+
+        assert tags["breadcrumb.groq.retry"] == last
 
     def test_non_retry_log_does_not_emit_breadcrumb(self):
         from core.groq_tracing import install_groq_retry_breadcrumbs

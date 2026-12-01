@@ -131,8 +131,9 @@ class TestMalformedSignatureHeader:
     puts in X-Slack-Signature arrives as a str codepoint in U+0000..U+00FF.
     ``hmac.compare_digest`` refuses non-ASCII str operands with TypeError, so
     comparing as str turned a one-byte change to a forged header into an
-    unauthenticated 500 on ``POST /slack/interactivity`` (Sentry-capturing,
-    unrate-limited) instead of the flat 401 the route documents.
+    unauthenticated 500 on ``POST /slack/interactivity`` (each one a PostHog
+    ``$exception`` event, unrate-limited) instead of the flat 401 the route
+    documents.
     """
 
     def test_rejects_non_ascii_signature_without_raising(self):
@@ -269,8 +270,8 @@ class TestFailClosedConditions:
         int-from-str cap, and comparing one of those against ``time.time()``'s
         float raises OverflowError -- which the ValueError guard does not
         catch. On an unauthenticated endpoint that is a 500 instead of the flat
-        401 every other malformed header gets, and an unhandled 500 ships the
-        frame's locals (including the signing secret) to Sentry.
+        401 every other malformed header gets, and each unhandled 500 is a
+        PostHog ``$exception`` event an unauthenticated caller can mint at will.
         """
         body = b"payload=x"
 

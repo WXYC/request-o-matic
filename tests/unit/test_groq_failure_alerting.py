@@ -37,7 +37,7 @@ quietly turn a degraded response into an error one.
 """
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import cast
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -76,26 +76,33 @@ def _status_error(cls, status: int, message: str):
     return cls(message, response=httpx.Response(status, request=_GROQ_REQUEST), body=None)
 
 
-# The 404 that actually happened, reproduced verbatim from the 2026-08-17 event.
-MODEL_DECOMMISSIONED = _status_error(
-    NotFoundError,
-    404,
-    "Error code: 404 - {'error': {'message': 'The model `llama-3.1-8b-instant` does not "
-    "exist or you do not have access to it.', 'type': 'invalid_request_error', "
-    "'code': 'model_not_found'}}",
-)
+def _model_decommissioned():
+    # The 404 that actually happened, reproduced verbatim from the 2026-08-17 event.
+    return _status_error(
+        NotFoundError,
+        404,
+        "Error code: 404 - {'error': {'message': 'The model `llama-3.1-8b-instant` does not "
+        "exist or you do not have access to it.', 'type': 'invalid_request_error', "
+        "'code': 'model_not_found'}}",
+    )
 
-PERMANENT_ERRORS = [
-    MODEL_DECOMMISSIONED,
-    _status_error(AuthenticationError, 401, "Invalid API Key"),
-    _status_error(PermissionDeniedError, 403, "You do not have access to this model"),
-    _status_error(BadRequestError, 400, "unsupported parameter: reasoning_effort"),
+
+# Factories, not instances, for tests that report through PostHog: its errors
+# client marks an exception object as reported and skips it from then on, so a
+# shared instance would make a second run in the same process send nothing.
+PERMANENT_ERROR_FACTORIES: list[Callable[[], Exception]] = [
+    _model_decommissioned,
+    lambda: _status_error(AuthenticationError, 401, "Invalid API Key"),
+    lambda: _status_error(PermissionDeniedError, 403, "You do not have access to this model"),
+    lambda: _status_error(BadRequestError, 400, "unsupported parameter: reasoning_effort"),
     # Not a groq type at all: the parser raises this when Groq answers with
     # something that isn't JSON, and any future unanticipated failure lands here
     # too. Permanent is the fail-loud default.
-    ValueError("Invalid JSON response from Groq"),
-    RuntimeError("something nobody enumerated"),
+    lambda: ValueError("Invalid JSON response from Groq"),
+    lambda: RuntimeError("something nobody enumerated"),
 ]
+MODEL_DECOMMISSIONED = _model_decommissioned()
+PERMANENT_ERRORS = [make() for make in PERMANENT_ERROR_FACTORIES]
 PERMANENT_IDS = [
     "model_decommissioned_404",
     "bad_api_key_401",
@@ -204,10 +211,12 @@ def posthog_errors() -> Iterator[CountingPosthog]:
 class TestGradingReachesPostHog:
     """The grading above is only an alert if PostHog sees the difference."""
 
-    @pytest.mark.parametrize("exc", PERMANENT_ERRORS, ids=PERMANENT_IDS)
+    @pytest.mark.parametrize("make_exc", PERMANENT_ERROR_FACTORIES, ids=PERMANENT_IDS)
     @pytest.mark.asyncio
-    async def test_permanent_failure_is_one_stack_traced_exception_event(self, posthog_errors, exc):
-        await _post_request(exc)
+    async def test_permanent_failure_is_one_stack_traced_exception_event(
+        self, posthog_errors, make_exc
+    ):
+        await _post_request(make_exc())
 
         assert posthog_errors.events == ["$exception"]
         properties = posthog_errors.captures[0].properties

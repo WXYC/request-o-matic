@@ -74,8 +74,8 @@ def is_authorized_slack_user_in(user_id: str | None, authorized: frozenset[str])
     of ``json.loads`` output, which is typed ``Any``, so a payload whose
     ``user.id`` is a list or an object would reach the ``in`` test and raise
     ``TypeError: unhashable type`` -- a 500 rather than a refusal, and on this
-    route an uncaught exception is a 500 whose Sentry event carries the
-    settings object. Enforcing the declared ``str | None`` contract here closes
+    route an uncaught exception is a 500 and a PostHog ``$exception`` event.
+    Enforcing the declared ``str | None`` contract here closes
     that at every caller instead of relying on each one to remember an
     isinstance check.
 
@@ -174,10 +174,16 @@ async def resolve_authorized_users(
         # The ordinary denial one frame up already leaves a breadcrumb, so
         # without this the *degraded* case -- the one where a refusal may be
         # wrong -- would be the only one with no error-tracking signal to
-        # correlate it against the outage that caused it.
+        # correlate it against the outage that caused it. Its own category,
+        # because a breadcrumb is a `breadcrumb.<category>` tag on the request's
+        # PostHog context: under the denial's `slack_ban` it would be
+        # overwritten in the same request.
         add_breadcrumb(
-            category="slack_ban",
-            message="Moderator roster unavailable; authorized set degraded to the env allowlist",
+            category="slack_ban.roster_degraded",
+            message=(
+                "Moderator roster unavailable; authorized set degraded to the env allowlist "
+                f"({len(environment)} entries)"
+            ),
         )
         return AuthorizedUsers(environment, degraded=True)
 

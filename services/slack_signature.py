@@ -73,10 +73,10 @@ def verify_slack_signature(
     # float") -- which ValueError above does not catch. On an unauthenticated
     # endpoint that turns a ~400-digit timestamp header into a 500 instead of
     # the flat 401 every other malformed header gets, and every such 500 is an
-    # unhandled exception that ships this frame's locals -- including
-    # ``signing_secret`` -- to Sentry. Truncating `now` to whole seconds is
-    # lossless for this comparison: Slack's timestamps are integer seconds and
-    # the window is 300 of them.
+    # unhandled exception that becomes a PostHog `$exception` event -- an
+    # unauthenticated caller minting error events at will. Truncating `now` to
+    # whole seconds is lossless for this comparison: Slack's timestamps are
+    # integer seconds and the window is 300 of them.
     current_time = time.time() if now is None else now
     if abs(int(current_time) - request_time) > max_age_seconds:
         return False
@@ -89,11 +89,11 @@ def verify_slack_signature(
     # attacker-controlled X-Slack-Signature can hold any byte >= 0x80, and
     # hmac.compare_digest raises TypeError on str operands that aren't pure
     # ASCII -- which on an unauthenticated endpoint turns a forged header into
-    # a 500 (and a Sentry event) instead of the 401 every other bad signature
-    # gets. latin-1 is the exact inverse of that decode, so it recovers the
-    # header's bytes as sent; a value it can't encode never came off the wire
-    # and could not have matched an ASCII hex digest anyway. compare_digest
-    # stays constant-time over the bytes.
+    # a 500 (and a PostHog `$exception` event) instead of the 401 every other
+    # bad signature gets. latin-1 is the exact inverse of that decode, so it
+    # recovers the header's bytes as sent; a value it can't encode never came
+    # off the wire and could not have matched an ASCII hex digest anyway.
+    # compare_digest stays constant-time over the bytes.
     try:
         provided_signature = signature.encode("latin-1")
     except UnicodeEncodeError:

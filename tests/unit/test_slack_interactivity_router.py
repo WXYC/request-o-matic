@@ -334,7 +334,7 @@ class TestSignatureVerification:
         """Starlette decodes headers as latin-1, so a forged X-Slack-Signature
         can carry any byte >= 0x80. Comparing it as a str raised TypeError
         inside hmac.compare_digest, turning this unauthenticated, unrate-limited
-        endpoint into a free 500 (and Sentry event) generator."""
+        endpoint into a free 500 (and PostHog `$exception`) generator."""
         payload = _block_actions_payload()
         body = _form_body(payload)
         app = _build_app(slack=_mock_slack_service(), ban_client=_mock_ban_client())
@@ -497,9 +497,9 @@ class TestBlockActionsOpensModal:
     )
     async def test_valid_json_that_is_not_an_object_is_400_not_500(self, payload_json):
         """Only Slack can produce a valid signature, so this is post-auth --
-        but a 500 here is an unhandled exception, and this service's Sentry
-        init ships frame locals, so every avoidable 500 on this route is an
-        avoidable settings-bearing event.
+        but a 500 here is an unhandled exception, and every unhandled exception
+        is a PostHog `$exception` event, so every avoidable 500 on this route is
+        an avoidable error event.
         """
         slack = _mock_slack_service()
         body = urlencode({"payload": payload_json}).encode()
@@ -528,9 +528,9 @@ class TestBlockActionsOpensModal:
     )
     async def test_malformed_user_field_is_denied_not_500(self, user_field):
         """`user.id` is json.loads output, so it is Any. An unhashable value
-        reaching the allowlist test raises TypeError -- a 500 whose Sentry
-        event carries the settings object, which is the failure class the
-        authorization check was added to help close, not widen.
+        reaching the allowlist test raises TypeError -- a 500 and a PostHog
+        `$exception` event, which is the failure class the authorization check
+        was added to help close, not widen.
         """
         slack = _mock_slack_service()
         payload = _block_actions_payload()
@@ -745,7 +745,8 @@ class TestViewSubmissionAuthorization:
             await _post(app, body, _signed_headers(SIGNING_SECRET, body))
 
         mock_crumb.assert_called_once_with(
-            category="slack_ban", message="Unauthorized ban attempt via Slack interactivity"
+            category="slack_ban",
+            message="Unauthorized ban attempt via Slack interactivity (user=U99UNAUTHORIZED)",
         )
 
     @pytest.mark.asyncio
@@ -1029,6 +1030,39 @@ def _mock_moderator_client(current: list[str] | None = None) -> AsyncMock:
 
 class TestBanAuthorizationUsesTheUnion:
     """Who can ban is `SLACK_BAN_AUTHORIZED_USERS` unioned with the BS roster."""
+
+    @pytest.mark.asyncio
+    async def test_roster_outage_denial_keeps_both_breadcrumbs(self):
+        """A refusal caused by a roster outage must not read as an ordinary one.
+
+        wxyc-fastapi's `add_breadcrumb` is a `breadcrumb.<category>` tag on the
+        request's PostHog context, so a second breadcrumb in the same category
+        overwrites the first. The degraded-roster breadcrumb and the denial both
+        fire in one request here; both must survive onto any `$exception`.
+        """
+        from posthog import contexts
+
+        stored_only = "U07STORED"
+        broken = _mock_moderator_client()
+        broken.list_moderators = AsyncMock(
+            side_effect=ModeratorClientError(0, {"error": "upstream_unreachable"})
+        )
+        payload = _view_submission_payload(user_id=stored_only)
+        body = _form_body(payload)
+        app = _build_app(
+            slack=_mock_slack_service(), ban_client=_mock_ban_client(), moderator_client=broken
+        )
+
+        with contexts.new_context(fresh=True, capture_exceptions=False):
+            await _post(app, body, _signed_headers(SIGNING_SECRET, body))
+            tags = contexts.get_tags()
+
+        assert tags["breadcrumb.slack_ban"] == (
+            f"Unauthorized ban attempt via Slack interactivity (user={stored_only})"
+        )
+        assert tags["breadcrumb.slack_ban.roster_degraded"].startswith(
+            "Moderator roster unavailable"
+        )
 
     @pytest.mark.asyncio
     async def test_stored_moderator_can_ban_without_being_in_the_env_allowlist(self):
@@ -1320,7 +1354,7 @@ class TestRosterSubmissionAuthorization:
 
         mock_crumb.assert_called_once_with(
             category="slack_moderators",
-            message="Unauthorized moderator-roster save via Slack interactivity",
+            message="Unauthorized moderator-roster save via Slack interactivity (user=U99ZZZ)",
         )
 
     @pytest.mark.asyncio
@@ -1490,9 +1524,8 @@ class TestRosterSaveNeverReturnsA500:
 
     The `isinstance` guard protected only the leaf; every `.get()` on the way
     to it was unguarded, and `json.loads` of a non-string raises `TypeError`
-    rather than `JSONDecodeError`. An unhandled 500 on this route ships the
-    handler frame's locals to Sentry -- and `settings` is a local holding
-    `bs_internal_key`, `slack_signing_secret`, and the Groq key.
+    rather than `JSONDecodeError`. An unhandled 500 on this route is a PostHog
+    `$exception` event instead of a clean refusal.
     """
 
     @pytest.mark.asyncio
