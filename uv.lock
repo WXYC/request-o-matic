@@ -907,6 +907,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "python-dotenv" },
+    { name = "sentry-sdk", extra = ["fastapi"] },
     { name = "uvicorn" },
     { name = "wxyc-fastapi", extra = ["posthog"] },
 ]
@@ -939,6 +940,7 @@ requires-dist = [
     { name = "pytest-httpx", marker = "extra == 'dev'", specifier = ">=0.22.0" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.15.1" },
+    { name = "sentry-sdk", extras = ["fastapi"], specifier = ">=2.0,<3" },
     { name = "uvicorn", specifier = ">=0.24.0" },
     { name = "wxyc-fastapi", extras = ["posthog"], specifier = ">=1.6.0,<2.0.0" },
 ]
