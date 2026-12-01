@@ -207,6 +207,28 @@ def _caller_properties(
 router = APIRouter(tags=["request"])
 
 
+SLACK_POST_FAILED_DETAIL = "Failed to post to Slack"
+"""The 502 ``detail`` for a failed Slack post. Fixed text: ``/request`` is public."""
+
+
+def _describe_slack_error(exc: BaseException) -> str:
+    """Describe a Slack post failure in a form that is safe to log.
+
+    httpx error messages embed the request URL, and on the incoming-webhook
+    transport that URL is the credential, so a third-party exception is
+    reduced to its type and (for an error status) the HTTP status code.
+    ``SlackPostError`` text is built by this service from Slack's error code
+    and keeps its message: ``not_in_channel`` naming the channel is the
+    diagnosable failure (the bot was never ``/invite``d).
+    """
+    name = type(exc).__name__
+    if isinstance(exc, SlackPostError):
+        return f"{name}: {exc}"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"{name}, status {exc.response.status_code}"
+    return name
+
+
 async def _quarantine_banned_message(
     message: str,
     ban_result: BanCheckResult,
@@ -261,9 +283,7 @@ async def _quarantine_banned_message(
             bucket.record(slot, ts=posted_ts, blocks=blocks)
         return True
     except Exception as exc:
-        # str(exc) rather than a bare message: SlackPostError names the channel on
-        # not_in_channel, which is the diagnosable failure (the bot was never /invited).
-        logger.warning("Quarantine post failed (%s: %s)", type(exc).__name__, exc)
+        logger.warning("Quarantine post failed (%s)", _describe_slack_error(exc))
         return False
 
 
@@ -367,8 +387,8 @@ async def post_results_to_slack(
     try:
         await slack_service.post_blocks(blocks, metadata=build_slack_metadata(fingerprint))
     except Exception as e:
-        logger.error(f"Failed to post to Slack: {e}")
-        raise HTTPException(status_code=502, detail=f"Failed to post to Slack: {e}") from e
+        logger.error("Failed to post to Slack (%s)", _describe_slack_error(e))
+        raise HTTPException(status_code=502, detail=SLACK_POST_FAILED_DETAIL) from e
 
 
 async def _post_degraded_to_slack(
@@ -391,8 +411,8 @@ async def _post_degraded_to_slack(
     try:
         await slack_service.post_blocks(blocks, metadata=build_slack_metadata(fingerprint))
     except Exception as e:
-        logger.error(f"Failed to post degraded message to Slack: {e}")
-        raise HTTPException(status_code=502, detail=f"Failed to post to Slack: {e}") from e
+        logger.error("Failed to post degraded message to Slack (%s)", _describe_slack_error(e))
+        raise HTTPException(status_code=502, detail=SLACK_POST_FAILED_DETAIL) from e
 
 
 def _emit_server_timing_header(
