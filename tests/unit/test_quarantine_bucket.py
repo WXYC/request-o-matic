@@ -232,6 +232,25 @@ def test_no_counter_is_owed_to_a_post_that_has_aged_out(bucket, clock):
     assert bucket.claim_edit(FP_A) is None
 
 
+def test_a_claim_that_moves_the_counter_hands_back_the_old_carrier(bucket, clock):
+    """A carries the counter; B is recorded while a newer C is in flight, then C fails."""
+    _fill(bucket, FP_A, 1)
+    assert bucket.claim_edit(FP_A) is not None
+    clock.t += QUARANTINE_WINDOW_SECONDS + 1
+    b, c = bucket.admit(FP_A), bucket.admit(FP_A)
+    assert b is not None and c is not None
+    bucket.record(b, ts="tsB", blocks=BLOCKS)
+    assert _stale(bucket, FP_A, b) == []  # C is newer and still in flight
+    bucket.release(FP_A, c)
+    assert bucket.admit(FP_A) is None  # inside the cooldown
+
+    edit = bucket.claim_edit(FP_A)
+
+    assert edit is not None and (edit.ts, edit.count) == ("tsB", 1)
+    assert [(p.ts, p.blocks) for p in edit.restore] == [("ts2", BLOCKS)]
+    assert bucket._state[FP_A].carriers == [b]
+
+
 def test_a_count_is_only_rendered_when_higher_than_the_last_one_for_that_ts(bucket, clock):
     """Edits can never lower a rendered count, even when claims arrive back to back."""
     _fill(bucket, FP_A, 2)

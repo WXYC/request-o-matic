@@ -1185,3 +1185,55 @@ class TestFailedEditsAreRetried:
         await _send(app)  # post 5: post 3 is handed back and restored
 
         assert _counter_lines(landed["170000.003"]) == 0
+
+
+class TestCounterMovesToAnOlderPost:
+    """When the newest post fails, the counter falls back without leaving a second line."""
+
+    @pytest.mark.asyncio
+    async def test_the_old_carrier_is_restored_when_a_failure_moves_the_counter(
+        self, make_app, mod_slack, clock
+    ):
+        gate_b, gate_c = asyncio.Event(), asyncio.Event()
+        calls = 0
+
+        async def post(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            n = calls
+            if n == 4:  # B
+                await gate_b.wait()
+            if n == 5:  # C
+                await gate_c.wait()
+                raise SlackPostError("not_in_channel")
+            if n == 6:  # refused at once, which starts the cooldown
+                raise httpx.ConnectError("refused", request=_SLACK_REQUEST)
+            return f"170000.00{n}"
+
+        mod_slack.post_blocks.side_effect = post
+        app = make_app()
+        for _ in range(4):  # three posts, then one suppression rendered on the third (A)
+            await _send(app)
+        clock.t += QUARANTINE_WINDOW_SECONDS + 1
+        for _ in range(3):  # B and C in flight, then a refused post
+            await _send(app)
+        await _send(app)  # suppressed inside the cooldown
+        gate_b.set()
+        await _settle()  # B is recorded while C, newer, is still in flight
+        gate_c.set()
+        await _settle()  # C fails: the counter moves to B
+
+        shown = _rendered_blocks(mod_slack)
+        assert _counter_lines(shown["170000.003"]) == 0
+        assert _counter_lines(shown["170000.004"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_post_without_a_ts_does_not_block_the_counter(self, make_app, mod_slack):
+        mod_slack.post_blocks.side_effect = ["170000.001", "170000.002", None]
+        app = make_app()
+        for _ in range(4):  # the third post returns no ts, then a suppression
+            await _send(app)
+
+        kwargs = mod_slack.update_message.call_args.kwargs
+        assert kwargs["ts"] == "170000.002"
+        assert kwargs["blocks"][-1]["elements"][-1]["text"].endswith("and 1 more this hour")
