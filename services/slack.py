@@ -109,14 +109,31 @@ def maybe_append_unban_menu(
 
     The unban deletes the ``banned_fingerprints`` row for the fingerprint in the post's
     metadata, so the menu is offered only when that can lift the ban: the fingerprint must be
-    usable (same test as :func:`build_slack_metadata`), and ``ban_source`` must not be
-    ``"user"``. An account ban is not a fingerprint row; the delete would succeed (it is
-    idempotent) and the post would claim an unban that never happened. Account bans are lifted
+    usable (same test as :func:`build_slack_metadata`), and ``ban_source`` must be
+    ``"fingerprint"``. This is an allowlist: an account ban, an absent source, or any source
+    added later is not known to be a fingerprint row, and the delete would succeed (it is
+    idempotent) while the post claimed an unban that never happened. Account bans are lifted
     in the Backend-Service admin UI.
     """
-    if ban_source == "user" or normalize_fingerprint(fingerprint) is None:
+    if ban_source != "fingerprint" or normalize_fingerprint(fingerprint) is None:
         return blocks
     return [*blocks, _build_unban_menu_block()]
+
+
+def strip_unban_menu(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return ``blocks`` without the "Unban requester" overflow (#310), so a lifted post
+    cannot be clicked again. Other elements and blocks are kept; an ``actions`` block left
+    empty is dropped. The input is not mutated.
+    """
+    stripped: list[dict[str, Any]] = []
+    for block in blocks:
+        if block.get("type") != "actions":
+            stripped.append(block)
+            continue
+        elements = [e for e in block.get("elements") or [] if e.get("action_id") != UNBAN_ACTION_ID]
+        if elements:
+            stripped.append({**block, "elements": elements})
+    return stripped
 
 
 def build_slack_metadata(fingerprint: str | None) -> dict[str, Any] | None:

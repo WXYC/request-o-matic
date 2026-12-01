@@ -18,6 +18,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from services.slack import strip_unban_menu
+
 QUARANTINE_POSTS_PER_HOUR = 3
 QUARANTINE_WINDOW_SECONDS = 3600
 #: Minimum gap between Slack calls a key may cause beyond its first posts: counter edits, and a
@@ -283,7 +285,8 @@ class QuarantineBucket:
         Returns False when no tracked post has this ``ts`` (aged out of memory, or a restart):
         nothing later can rewrite such a post either. A counter edit already claimed when this
         runs carries the old blocks and can still overwrite the footer; the window is the one
-        in-flight ``chat.update``.
+        in-flight ``chat.update``. The Unban overflow comes off the stored blocks with it, so
+        a later edit cannot put the control back on a post whose ban is already lifted.
         """
         found = False
         for state in self._state.values():
@@ -291,7 +294,7 @@ class QuarantineBucket:
                 if post.ts == ts and post.blocks is not None:
                     # A post can sit in both lists; the second pass must not add a second footer.
                     if not post.blocks or post.blocks[-1] is not footer:
-                        post.blocks = [*post.blocks, footer]
+                        post.blocks = [*strip_unban_menu(post.blocks), footer]
                     found = True
         return found
 

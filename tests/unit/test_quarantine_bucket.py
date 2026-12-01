@@ -19,6 +19,7 @@ from services.quarantine_bucket import (
     QuarantineEdit,
     QuarantineSlot,
 )
+from services.slack import UNBAN_ACTION_ID, maybe_append_unban_menu
 
 FP_A = "11111111-1111-4111-8111-111111111111"
 FP_B = "22222222-2222-4222-8222-222222222222"
@@ -588,3 +589,20 @@ def test_a_post_that_is_both_live_and_a_carrier_gets_one_footer(bucket):
     bucket.append_footer("ts2", FOOTER)
 
     assert bucket._state[FP_A].posts[-1].blocks == [*BLOCKS, FOOTER]
+
+
+def test_a_footer_takes_the_unban_menu_off_the_stored_blocks(bucket):
+    """A lifted post must not offer Unban again, including after a later counter edit."""
+    with_menu = maybe_append_unban_menu(BLOCKS, FP_A, "fingerprint")
+    for i in range(3):
+        slot = bucket.admit(FP_A)
+        assert slot is not None
+        bucket.record(slot, ts=f"ts{i}", blocks=with_menu)
+    assert bucket.admit(FP_A) is None
+
+    bucket.append_footer("ts2", FOOTER)
+
+    edit = bucket.claim_edit(FP_A)
+    assert edit is not None and edit.ts == "ts2"
+    assert edit.blocks == [*BLOCKS, FOOTER]
+    assert UNBAN_ACTION_ID not in repr(edit.blocks)

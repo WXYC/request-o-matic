@@ -52,6 +52,7 @@ from services.slack import (
     SLACK_METADATA_EVENT_TYPE,
     UNBAN_ACTION_ID,
     UNBAN_MENU_OPTION_VALUE,
+    maybe_append_unban_menu,
 )
 
 SIGNING_SECRET = "test-signing-secret"
@@ -1717,8 +1718,24 @@ class TestEmptySaveFromARetryModalIsRefused:
 # Unban requester overflow on the moderators-channel quarantine post (#310)
 # -------------------------------------------------------------------------
 
-UNBAN_FOOTER_TEXT = f"\u21a9\ufe0f Unbanned by <@{ACTING_USER}>"
+UNBAN_FOOTER_TEXT = f"\u21a9\ufe0f Device unbanned by <@{ACTING_USER}>"
 POST_BLOCKS = [{"type": "section", "text": {"type": "mrkdwn", "text": "*hi juana*"}}]
+# The post as the quarantine path publishes it: content, then the Unban overflow.
+POST_BLOCKS_WITH_MENU = maybe_append_unban_menu(POST_BLOCKS, FINGERPRINT, "fingerprint")
+
+
+def _unban_elements(blocks: list[dict]) -> list[dict]:
+    return [
+        el
+        for b in blocks
+        if b.get("type") == "actions"
+        for el in b["elements"]
+        if el.get("action_id") == UNBAN_ACTION_ID
+    ]
+
+
+def _footers(blocks: list[dict]) -> list[dict]:
+    return [b for b in blocks if b.get("type") == "context" and "unbanned by" in json.dumps(b)]
 
 
 def _unban_payload(**kwargs: Any) -> dict:
@@ -1792,6 +1809,12 @@ class TestUnbanOverflowClick:
 
         slack.post_ephemeral.assert_awaited_once()
         assert slack.post_ephemeral.call_args.kwargs["user"] == ACTING_USER
+        # The ack claims only the device ban: BS checks a device ban before an account ban,
+        # so an account ban on the same requester is still in force.
+        ack = slack.post_ephemeral.call_args.kwargs["text"]
+        assert ack.startswith("Device ban lifted.")
+        assert "Backend-Service admin UI" in ack
+        assert "go through" not in ack
         kwargs = slack.update_message.call_args.kwargs
         assert (kwargs["channel"], kwargs["ts"]) == (CHANNEL_ID, MESSAGE_TS)
         assert kwargs["blocks"][:-1] == POST_BLOCKS
@@ -1972,6 +1995,32 @@ class TestUnbanFooterSurvivesQuarantineEdits:
         assert edit is not None
         assert [b["elements"][0]["text"] for b in edit.blocks[1:]] == [UNBAN_FOOTER_TEXT]
         assert "more this hour" not in json.dumps(edit.blocks)
+
+    @pytest.mark.asyncio
+    async def test_a_lifted_post_loses_its_unban_menu_rendered_stored_and_after_an_edit(self):
+        """One click, one footer: the overflow comes off so the post can't be clicked again."""
+        bucket = QuarantineBucket()
+        for ts in ("1699999999.000001", "1699999999.000002", MESSAGE_TS):
+            slot = bucket.admit(FINGERPRINT)
+            assert slot is not None
+            bucket.record(slot, ts=ts, blocks=POST_BLOCKS_WITH_MENU)
+        slack = _mock_slack_service()
+
+        await _click_unban(
+            _build_app(slack=slack, ban_client=_unban_client(), bucket=bucket),
+            _unban_payload(blocks=POST_BLOCKS_WITH_MENU),
+        )
+
+        rendered = slack.update_message.call_args.kwargs["blocks"]
+        assert slot is not None and slot.blocks is not None
+        stored = slot.blocks
+        assert bucket.admit(FINGERPRINT) is None  # a fourth message is withheld
+        edit = bucket.claim_edit(FINGERPRINT)
+        assert edit is not None and edit.ts == MESSAGE_TS
+        for blocks in (rendered, stored, edit.blocks):
+            assert _unban_elements(blocks) == []
+            assert len(_footers(blocks)) == 1
+            assert blocks[0] == POST_BLOCKS[0]
 
     @pytest.mark.asyncio
     async def test_a_post_the_bucket_no_longer_tracks_still_gets_the_footer(self):
