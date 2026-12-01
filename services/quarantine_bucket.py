@@ -290,11 +290,11 @@ class QuarantineBucket:
         """
         found = False
         for state in self._state.values():
-            for post in [*state.posts, *state.carriers]:
+            # A post can sit in both lists: dedupe by identity so it gets one footer. A second
+            # click's footer replaces the first through strip_unban_menu's footer block_id.
+            for post in {id(p): p for p in [*state.posts, *state.carriers]}.values():
                 if post.ts == ts and post.blocks is not None:
-                    # A post can sit in both lists; the second pass must not add a second footer.
-                    if not post.blocks or post.blocks[-1] is not footer:
-                        post.blocks = [*strip_unban_menu(post.blocks), footer]
+                    post.blocks = [*strip_unban_menu(post.blocks), footer]
                     found = True
         return found
 

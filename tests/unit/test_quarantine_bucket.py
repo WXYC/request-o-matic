@@ -19,7 +19,7 @@ from services.quarantine_bucket import (
     QuarantineEdit,
     QuarantineSlot,
 )
-from services.slack import UNBAN_ACTION_ID, maybe_append_unban_menu
+from services.slack import UNBAN_ACTION_ID, UNBAN_FOOTER_BLOCK_ID, maybe_append_unban_menu
 
 FP_A = "11111111-1111-4111-8111-111111111111"
 FP_B = "22222222-2222-4222-8222-222222222222"
@@ -606,3 +606,21 @@ def test_a_footer_takes_the_unban_menu_off_the_stored_blocks(bucket):
     assert edit is not None and edit.ts == "ts2"
     assert edit.blocks == [*BLOCKS, FOOTER]
     assert UNBAN_ACTION_ID not in repr(edit.blocks)
+
+
+def test_two_clicks_on_one_post_leave_one_footer_the_latest(bucket):
+    """Concurrent clicks build separate footer dicts; the shared block_id keeps one."""
+
+    def footer(user: str) -> dict[str, Any]:
+        return {
+            "type": "context",
+            "block_id": UNBAN_FOOTER_BLOCK_ID,
+            "elements": [{"type": "mrkdwn", "text": f"unbanned by {user}"}],
+        }
+
+    _post(bucket, FP_A, "tsA")
+
+    bucket.append_footer("tsA", footer("U1"))
+    bucket.append_footer("tsA", footer("U2"))
+
+    assert bucket._state[FP_A].posts[0].blocks == [*BLOCKS, footer("U2")]
