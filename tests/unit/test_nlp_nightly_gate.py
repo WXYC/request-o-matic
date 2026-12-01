@@ -137,6 +137,19 @@ class TestWatchedChanges:
         assert "services/parser.py" in WATCHED_PATHS
         assert "tests/scenarios.py" in WATCHED_PATHS
 
+    @pytest.mark.parametrize(
+        "path",
+        ["services/llm/groq.py", "services/llm/__init__.py", "services/llm/backends/gemini.py"],
+    )
+    def test_the_parser_backend_package_is_watched(self, path):
+        """The parser-provider plan moves the LLM call -- model kwargs, schema mode,
+        retry settings -- out of services/parser.py into services/llm/. Without this
+        pattern, those edits would stop triggering the live suite."""
+        assert watched_changes([path]) == [path]
+
+    def test_a_sibling_module_named_like_the_package_is_not_watched(self):
+        assert watched_changes(["services/llm_utils.py"]) == []
+
     def test_the_gate_watches_itself(self):
         """Editing the gate or the workflow must trigger a run, so a broken change
         to either is caught the same night rather than by never firing again."""
@@ -171,22 +184,44 @@ diff --git a/core/dependencies.py b/core/dependencies.py
 """
 
     def test_a_groq_hunk_counts(self):
-        assert hunk_mentions(self.GROQ_DIFF, "groq") is True
+        assert hunk_mentions(self.GROQ_DIFF, ("groq",)) is True
 
     def test_an_unrelated_hunk_does_not(self):
-        assert hunk_mentions(self.BAN_ROSTER_DIFF, "groq") is False
+        assert hunk_mentions(self.BAN_ROSTER_DIFF, ("groq",)) is False
 
     def test_file_headers_do_not_match_themselves(self):
         """`+++ b/core/groq_tracing.py` is not evidence that a Groq line moved."""
         header_only = "--- a/core/groq_tracing.py\n+++ b/core/groq_tracing.py\n"
-        assert hunk_mentions(header_only, "groq") is False
+        assert hunk_mentions(header_only, ("groq",)) is False
 
     def test_context_lines_do_not_count(self):
         """An unchanged mention means the keyword was already there and stayed."""
-        assert hunk_mentions("@@ -1 +1 @@\n     client = AsyncGroq()\n", "groq") is False
+        assert hunk_mentions("@@ -1 +1 @@\n     client = AsyncGroq()\n", ("groq",)) is False
 
     def test_keyword_is_matched_case_insensitively(self):
-        assert hunk_mentions("+from groq import AsyncGroq\n", "GROQ") is True
+        assert hunk_mentions("+from groq import AsyncGroq\n", ("GROQ",)) is True
+
+    @pytest.mark.parametrize(
+        ("added_line", "expected"),
+        [
+            ('+    parser_backend: str = Field(default="groq")', True),
+            ("+    gemini_api_key: str | None = None", True),
+            ("+def get_parser_backend(settings: Settings) -> ParserBackend:", True),
+            ("+    groq_api_key: str | None = None", True),
+            ("+    slack_webhook_url: str = Field(...)", False),
+        ],
+        ids=["parser-backend-setting", "gemini-key", "backend-dependency", "groq-key", "unrelated"],
+    )
+    def test_every_parser_llm_keyword_counts(self, added_line, expected):
+        """Shared files trigger on any parser-LLM wiring, not only Groq: selecting
+        a backend or adding a provider key changes what the parser talks to."""
+        diff = f"--- a/config/settings.py\n+++ b/config/settings.py\n@@ -1 +1 @@\n{added_line}\n"
+        assert hunk_mentions(diff, KEYWORD_WATCHED["config/settings.py"]) is expected
+
+    def test_both_shared_files_watch_the_same_keywords(self):
+        """The backend selector and provider keys land in either file; a keyword
+        added to one and forgotten in the other would silently miss half of them."""
+        assert KEYWORD_WATCHED["config/settings.py"] == KEYWORD_WATCHED["core/dependencies.py"]
 
     def test_only_keyword_watched_files_are_diffed(self):
         """An ordinary changed file must not cost a git call."""

@@ -15,7 +15,7 @@ Two gates, in order:
    skip a night.
 2. **Path diff.** `git diff <last-validated-sha> <head>` filtered through
    `WATCHED_PATHS`, plus `KEYWORD_WATCHED` for shared files where only a
-   Groq-mentioning hunk counts. When the baseline is unknown (first run, or the
+   hunk mentioning the parser's LLM wiring counts. When the baseline is unknown (first run, or the
    SHA is gone after a force-push) the gate fails open and runs.
 
 Usage:
@@ -61,6 +61,10 @@ _EDT_OFFSET = timedelta(hours=-4)
 # SDK bump with a manual `workflow_dispatch` instead of running most nights.
 WATCHED_PATHS: tuple[str, ...] = (
     "services/parser.py",
+    # The parser's LLM backends (the ParserBackend seam and each provider's call
+    # kwargs, schema mode and retry settings) live here once the call moves out
+    # of services/parser.py. `*` crosses `/`, so nested modules are covered.
+    "services/llm/*",
     "core/groq_tracing.py",
     "tests/scenarios.py",
     "tests/integration/test_integration.py",
@@ -82,12 +86,19 @@ WATCHED_PATHS: tuple[str, ...] = (
 # would have spent the shared TPM bucket (#118, the resource this gate exists to
 # conserve) on a change that cannot move the prompt or the model.
 #
-# So they trigger only when the *diff itself* mentions the keyword. The one that
-# would have qualified is the commit that switched the client to AsyncGroq --
-# precisely the kind of change worth a live run.
-KEYWORD_WATCHED: dict[str, str] = {
-    "core/dependencies.py": "groq",
-    "config/settings.py": "groq",
+# So they trigger only when the *diff itself* mentions one of the keywords. The
+# one that would have qualified is the commit that switched the client to
+# AsyncGroq -- precisely the kind of change worth a live run.
+#
+# The keywords cover the parser's LLM wiring generally, not only Groq: the
+# `parser_backend` selector and dependency, and each provider's key and client
+# (`gemini`). Matching is case-insensitive substring, not regex, so every
+# provider-specific name must contain its keyword (e.g. `gemini_api_key`).
+_PARSER_LLM_KEYWORDS: tuple[str, ...] = ("groq", "parser_backend", "gemini")
+
+KEYWORD_WATCHED: dict[str, tuple[str, ...]] = {
+    "core/dependencies.py": _PARSER_LLM_KEYWORDS,
+    "config/settings.py": _PARSER_LLM_KEYWORDS,
 }
 
 # Not watched at all: routers/parse.py. It looks like NLP surface, but
@@ -134,18 +145,24 @@ def watched_changes(paths: Iterable[str], patterns: Sequence[str] = WATCHED_PATH
     return [path for path in paths if any(fnmatch(path, pattern) for pattern in patterns)]
 
 
-def hunk_mentions(diff_text: str, keyword: str) -> bool:
-    """True when an added or removed line in `diff_text` mentions `keyword`.
+def hunk_mentions(diff_text: str, keywords: tuple[str, ...]) -> bool:
+    """True when an added or removed line in `diff_text` mentions any of `keywords`.
 
-    Only `+`/`-` lines count: a context line means the keyword was already there
-    and did not move. The `+++`/`---` file headers are excluded too, or every
-    diff of a file whose own name contains the keyword would match itself.
+    Matching is case-insensitive substring. Only `+`/`-` lines count: a context
+    line means the keyword was already there and did not move. The `+++`/`---`
+    file headers are excluded too, or every diff of a file whose own name
+    contains a keyword would match itself.
+
+    `keywords` is a tuple rather than any `Sequence[str]` on purpose: a bare
+    `str` is itself a sequence of strings, and iterating it would match single
+    characters.
     """
-    needle = keyword.lower()
+    needles = tuple(keyword.lower() for keyword in keywords)
     for line in diff_text.splitlines():
         if line.startswith(("+++", "---")) or not line.startswith(("+", "-")):
             continue
-        if needle in line.lower():
+        lowered = line.lower()
+        if any(needle in lowered for needle in needles):
             return True
     return False
 
@@ -251,8 +268,8 @@ def resolve_keyword_hits(
     """
     hits = []
     for path in changed_files:
-        keyword = KEYWORD_WATCHED.get(path)
-        if keyword is None:
+        keywords = KEYWORD_WATCHED.get(path)
+        if keywords is None:
             continue
         diff = run(
             ["git", "diff", "-U0", base, head, "--", path],
@@ -263,7 +280,7 @@ def resolve_keyword_hits(
         # A failed diff for one file is not worth failing the night over, but it
         # must not read as "no Groq change" either -- treat it as a hit and let
         # the suite decide, consistent with the gate's fail-open posture.
-        if diff.returncode != 0 or hunk_mentions(diff.stdout, keyword):
+        if diff.returncode != 0 or hunk_mentions(diff.stdout, keywords):
             hits.append(path)
     return hits
 
