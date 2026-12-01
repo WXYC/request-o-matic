@@ -24,8 +24,10 @@ Slack remains the only hard dependency: if it fails, the endpoint returns 502.
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import TYPE_CHECKING
+from collections.abc import Coroutine
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import sentry_sdk
@@ -66,7 +68,7 @@ from services.ban_check_client import BanCheckClient, BanCheckResult, BanCheckUn
 from services.fingerprint import normalize_fingerprint
 from services.lookup_client import LookupRequest, LookupServiceClient
 from services.parser import GROQ_MODEL, MessageType, ParsedRequest, parse_request
-from services.quarantine_bucket import QuarantineBucket
+from services.quarantine_bucket import QuarantineBucket, QuarantineSlot
 from services.slack import (
     build_quarantine_blocks,
     build_simple_slack_blocks,
@@ -230,43 +232,97 @@ def _describe_slack_error(exc: BaseException) -> str:
     return f"{name}: {exc}"
 
 
-async def _quarantine_banned_message(
+#: Strong references to the in-flight quarantine tasks. The event loop keeps only weak ones, so a
+#: task nothing else holds can be collected before it finishes.
+_quarantine_tasks: set[asyncio.Task[None]] = set()
+
+
+def _spawn_quarantine_task(coro: Coroutine[Any, Any, None]) -> None:
+    """Run ``coro`` off the response path, holding a reference until it is done."""
+    task = asyncio.create_task(coro)
+    _quarantine_tasks.add(task)
+    task.add_done_callback(_quarantine_tasks.discard)
+
+
+async def _edit_quarantine_post(
+    key: str,
+    ts: str,
+    blocks: list[dict[str, Any]],
+    *,
+    slack: SlackService,
+    bucket: QuarantineBucket,
+    channel: str,
+) -> None:
+    """``chat.update`` a quarantine post, in the order this key's edits were claimed.
+
+    Logs a failure at WARNING (via :func:`_describe_slack_error`, never the raw httpx message)
+    rather than raising: nobody awaits a background task.
+    """
+    try:
+        async with bucket.edit_lock(key):
+            await slack.update_message(channel=channel, ts=ts, blocks=blocks)
+    except Exception as exc:
+        logger.warning("Quarantine edit failed (%s)", _describe_slack_error(exc))
+
+
+async def _trailing_quarantine_edit(
+    key: str, *, slack: SlackService, bucket: QuarantineBucket, channel: str
+) -> None:
+    """Wait out the key's edit cooldown, then render whatever has been withheld since."""
+    try:
+        while wait := bucket.edit_wait(key):
+            await bucket.sleep(wait)
+    finally:
+        bucket.end_trailing(key)
+    edit = bucket.claim_edit(key)
+    if edit is not None:
+        await _edit_quarantine_post(
+            key,
+            edit.ts,
+            with_suppressed_counter(edit.blocks, edit.count),
+            slack=slack,
+            bucket=bucket,
+            channel=channel,
+        )
+
+
+def _converge_quarantine_counter(
+    key: str, *, slack: SlackService, bucket: QuarantineBucket, channel: str
+) -> None:
+    """Edit the counter now if the throttle allows, else leave one trailing edit for later."""
+    edit = bucket.claim_edit(key)
+    if edit is not None:
+        _spawn_quarantine_task(
+            _edit_quarantine_post(
+                key,
+                edit.ts,
+                with_suppressed_counter(edit.blocks, edit.count),
+                slack=slack,
+                bucket=bucket,
+                channel=channel,
+            )
+        )
+    elif bucket.begin_trailing(key):
+        _spawn_quarantine_task(
+            _trailing_quarantine_edit(key, slack=slack, bucket=bucket, channel=channel)
+        )
+
+
+async def _post_quarantine(
+    key: str,
+    slot: QuarantineSlot,
     message: str,
     ban_result: BanCheckResult,
     fingerprint: str | None,
     *,
-    slack: SlackService | None,
+    slack: SlackService,
     bucket: QuarantineBucket,
-    channel: str | None,
-) -> bool:
-    """Post a banned caller's raw message to the moderators channel (#292).
-
-    Returns True only when a new post was made. Never raises: an exception escaping the
-    ban branch would turn the shadow-ban 403 into a 500 and tell the listener the backend
-    is doing extra work. Raw text only -- no parse, no LML -- so quarantined traffic costs
-    no Groq quota. ``fingerprint`` is the caller's normalized header and always rides in the
-    metadata; the rate-limit key is the user id for a user-level ban, so rotating the device
-    header cannot buy a fresh bucket, and the fingerprint otherwise. Failures log at WARNING:
-    ERROR would become a PostHog ``$exception`` against a small daily cap.
-    """
+    channel: str,
+) -> None:
+    """Post to the moderators channel and settle the slot :meth:`QuarantineBucket.admit` took."""
     try:
-        user_ban = ban_result.ban_source == "user" and ban_result.user_id
-        key = (ban_result.user_id if user_ban else fingerprint) or ban_result.user_id
-        if not channel or slack is None or not key:
-            return False
-        slot = bucket.admit(key)
-        if slot is None:
-            target = bucket.claim_edit(key)
-            if target is not None:
-                ts, blocks = target
-                await slack.update_message(
-                    channel=channel,
-                    ts=ts,
-                    blocks=with_suppressed_counter(blocks, bucket.suppressed(key)),
-                )
-            return False
-        blocks = build_quarantine_blocks(message, ban_result.ban_reason, ban_result.ban_source)
         try:
+            blocks = build_quarantine_blocks(message, ban_result.ban_reason, ban_result.ban_source)
             posted_ts = await slack.post_blocks(
                 blocks, metadata=build_slack_metadata(fingerprint), channel=channel
             )
@@ -276,12 +332,65 @@ async def _quarantine_banned_message(
             bucket.release(key, slot)
             raise
         except BaseException:
-            # A timeout may follow delivery, and a cancellation (shutdown, client disconnect)
-            # leaves it unknown: keep the slot spent, but never leave it looking in flight.
+            # A timeout may follow delivery, and a cancellation (shutdown) leaves it unknown:
+            # keep the slot spent, but never leave it looking in flight.
             bucket.cool_down(key, slot)
             raise
-        if posted_ts:
-            bucket.record(slot, ts=posted_ts, blocks=blocks)
+        if not posted_ts:
+            return
+        bucket.record(slot, ts=posted_ts, blocks=blocks)
+        # Messages withheld while this post was in flight are owed a counter on it now.
+        _converge_quarantine_counter(key, slack=slack, bucket=bucket, channel=channel)
+        stale = bucket.take_stale_counter(key, slot)
+        if stale is not None:
+            await _edit_quarantine_post(key, *stale, slack=slack, bucket=bucket, channel=channel)
+    except Exception as exc:
+        logger.warning("Quarantine post failed (%s)", _describe_slack_error(exc))
+
+
+def _quarantine_banned_message(
+    message: str,
+    ban_result: BanCheckResult,
+    fingerprint: str | None,
+    *,
+    slack: SlackService | None,
+    bucket: QuarantineBucket,
+    channel: str | None,
+) -> bool:
+    """Quarantine a banned caller's raw message to the moderators channel (#292).
+
+    Returns True when the message was admitted for quarantine: the bucket reserved a post for it.
+    The Slack post (or, past the cap, the counter edit) runs in a background task, so the 403
+    never waits on Slack and the result says what was decided, not whether Slack accepted it.
+    Never raises: an exception escaping the ban branch would turn the shadow-ban 403 into a 500
+    and tell the listener the backend is doing extra work. Raw text only -- no parse, no LML --
+    so quarantined traffic costs no Groq quota. ``fingerprint`` is the caller's normalized
+    header and always rides in the metadata; the rate-limit key is the user id for a user-level
+    ban, so rotating the device header cannot buy a fresh bucket, and the fingerprint otherwise.
+    Failures log at WARNING: ERROR would become a PostHog ``$exception`` against a small daily
+    cap.
+    """
+    try:
+        user_ban = ban_result.ban_source == "user" and ban_result.user_id
+        key = (ban_result.user_id if user_ban else fingerprint) or ban_result.user_id
+        if not channel or slack is None or not key:
+            return False
+        slot = bucket.admit(key)
+        if slot is None:
+            _converge_quarantine_counter(key, slack=slack, bucket=bucket, channel=channel)
+            return False
+        _spawn_quarantine_task(
+            _post_quarantine(
+                key,
+                slot,
+                message,
+                ban_result,
+                fingerprint,
+                slack=slack,
+                bucket=bucket,
+                channel=channel,
+            )
+        )
         return True
     except Exception as exc:
         logger.warning("Quarantine post failed (%s)", _describe_slack_error(exc))
@@ -657,14 +766,22 @@ async def handle_request(
                 # Shadow-ban semantics: nothing to the public channel, no Groq, no
                 # LML. iOS v3.2 silently swallows 403 so the listener sees nothing.
                 # The raw message is quarantined to the private moderators channel
-                # first (#292), so the capture below can report whether it was.
-                quarantined = await _quarantine_banned_message(
+                # (#292); the capture below reports whether it was admitted.
+                # Gated here, not in get_slack_interactivity_service: that provider also
+                # serves /slack/interactivity and /slack/commands, which moderators need
+                # whatever ENABLE_SLACK_INTEGRATION or a request's skip_slack says (#318).
+                quarantine_channel = (
+                    settings.slack_mod_channel_id
+                    if settings.enable_slack_integration and not request.skip_slack
+                    else None
+                )
+                quarantined = _quarantine_banned_message(
                     request.message,
                     ban_result,
                     normalized_fingerprint,
                     slack=quarantine_slack,
                     bucket=quarantine_bucket,
-                    channel=settings.slack_mod_channel_id,
+                    channel=quarantine_channel,
                 )
                 # PostHog capture is wrapped because a Posthog ingest outage
                 # raising here would otherwise prevent the 403 and 500 the

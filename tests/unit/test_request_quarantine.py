@@ -16,9 +16,11 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
+import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+import routers.request as request_module
 from config.settings import Settings, get_settings
 from core.dependencies import (
     get_ban_check_client,
@@ -32,7 +34,11 @@ from core.dependencies import (
 from core.exceptions import SlackPostError
 from routers.request import _quarantine_banned_message, router
 from services.ban_check_client import BanCheckClient, BanCheckResult
-from services.quarantine_bucket import QUARANTINE_SLACK_COOLDOWN_SECONDS, QuarantineBucket
+from services.quarantine_bucket import (
+    QUARANTINE_SLACK_COOLDOWN_SECONDS,
+    QUARANTINE_WINDOW_SECONDS,
+    QuarantineBucket,
+)
 
 FINGERPRINT = "11111111-1111-4111-8111-111111111111"
 OTHER_FINGERPRINT = "22222222-2222-4222-8222-222222222222"
@@ -48,6 +54,41 @@ class _Clock:
 
     def __call__(self) -> float:
         return self.t
+
+
+class _Sleeper:
+    """The bucket's ``sleep``: every trailing-edit wait parks here until a test wakes it."""
+
+    def __init__(self) -> None:
+        self.delays: list[float] = []
+        self._waiting: list[asyncio.Future[None]] = []
+
+    async def __call__(self, delay: float) -> None:
+        self.delays.append(delay)
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiting.append(future)
+        await future
+
+    def wake(self) -> None:
+        for future in self._waiting:
+            if not future.done():
+                future.set_result(None)
+        self._waiting.clear()
+
+
+async def _settle() -> None:
+    """Let the background quarantine tasks run until they finish or block on a gate."""
+    for _ in range(25):
+        await asyncio.sleep(0)
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _no_leftover_quarantine_tasks():
+    yield
+    leftovers = list(request_module._quarantine_tasks)
+    for task in leftovers:
+        task.cancel()
+    await asyncio.gather(*leftovers, return_exceptions=True)
 
 
 def _user_banned() -> BanCheckResult:
@@ -96,8 +137,13 @@ def clock():
 
 
 @pytest.fixture
-def bucket(clock):
-    return QuarantineBucket(now=clock)
+def sleeper():
+    return _Sleeper()
+
+
+@pytest.fixture
+def bucket(clock, sleeper):
+    return QuarantineBucket(now=clock, sleep=sleeper)
 
 
 @pytest.fixture
@@ -107,6 +153,7 @@ def make_app(public_slack, mod_slack, lookup_client, posthog, bucket):
         mod_channel: str | None = "C_MODS",
         interactivity_slack=mod_slack,
         ban_result: BanCheckResult | None = None,
+        enable_slack_integration: bool = True,
     ) -> FastAPI:
         ban_client = AsyncMock(spec=BanCheckClient)
         ban_client.check.return_value = ban_result or _banned()
@@ -120,17 +167,28 @@ def make_app(public_slack, mod_slack, lookup_client, posthog, bucket):
         app.dependency_overrides[get_ban_check_client] = lambda: ban_client
         app.dependency_overrides[get_quarantine_bucket] = lambda: bucket
         app.dependency_overrides[get_settings] = lambda: Settings(
-            groq_api_key="k", slack_mod_channel_id=mod_channel
+            groq_api_key="k",
+            slack_mod_channel_id=mod_channel,
+            enable_slack_integration=enable_slack_integration,
         )
         return app
 
     return _make
 
 
-async def _send(app: FastAPI, headers: dict[str, str] = HEADERS, message: str = MESSAGE):
+async def _send(
+    app: FastAPI,
+    headers: dict[str, str] = HEADERS,
+    message: str = MESSAGE,
+    *,
+    skip_slack: bool = False,
+):
+    """POST one request, then let the quarantine's background Slack work run."""
+    body = {"message": message, "skip_slack": skip_slack}
     with patch("routers.request.parse_request", new_callable=AsyncMock) as parse:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
-            response = await c.post("/api/v1/request", json={"message": message}, headers=headers)
+            response = await c.post("/api/v1/request", json=body, headers=headers)
+    await _settle()
     return response, parse
 
 
@@ -316,12 +374,15 @@ class TestQuarantineTelemetry:
         assert _blocked_properties(posthog)["quarantined"] is False
 
     @pytest.mark.asyncio
-    async def test_quarantined_false_when_slack_raises(self, make_app, mod_slack, posthog):
+    async def test_quarantined_means_admitted_even_when_slack_later_fails(
+        self, make_app, mod_slack, posthog
+    ):
+        """The post runs off the response path, so the event is captured before Slack answers."""
         mod_slack.post_blocks.side_effect = SlackPostError("not_in_channel")
 
         await _send(make_app())
 
-        assert _blocked_properties(posthog)["quarantined"] is False
+        assert _blocked_properties(posthog)["quarantined"] is True
 
     @pytest.mark.asyncio
     async def test_quarantined_false_when_suppressed(self, make_app, posthog):
@@ -487,14 +548,11 @@ class TestQuarantineHardening:
         Either way the slot never looks in flight afterwards, and the key cools down.
         """
         mod_slack.post_blocks.side_effect = error
-        call = _quarantine_banned_message(
+        admitted = _quarantine_banned_message(
             MESSAGE, _banned(), FINGERPRINT, slack=mod_slack, bucket=bucket, channel="C1"
         )
-        if isinstance(error, asyncio.CancelledError):
-            with pytest.raises(asyncio.CancelledError):
-                await call
-        else:
-            assert await call is False
+        assert admitted is True
+        await _settle()
 
         posts = bucket._state[FINGERPRINT].posts
         if released:
@@ -575,3 +633,343 @@ class TestQuarantineHardening:
         assert len(context) <= SLACK_SECTION_LIMIT
         assert "… · source: fingerprint" in context
         assert re.search(r"&[a-z]*…", context) is None
+
+
+class TestQuarantineGates:
+    """The quarantine honors the kill switches the public post honors (#318 item 2)."""
+
+    @pytest.mark.asyncio
+    async def test_disabled_slack_integration_no_ops(self, make_app, mod_slack, posthog):
+        response, _ = await _send(make_app(enable_slack_integration=False))
+
+        assert response.status_code == 403
+        mod_slack.post_blocks.assert_not_awaited()
+        mod_slack.update_message.assert_not_awaited()
+        assert _blocked_properties(posthog)["quarantined"] is False
+
+    @pytest.mark.asyncio
+    async def test_skip_slack_request_no_ops(self, make_app, mod_slack, posthog):
+        app = make_app()
+        for _ in range(4):  # past the cap, so an edit would also be due
+            response, _ = await _send(app, skip_slack=True)
+            assert response.status_code == 403
+
+        mod_slack.post_blocks.assert_not_awaited()
+        mod_slack.update_message.assert_not_awaited()
+        assert all(
+            c.kwargs["properties"]["quarantined"] is False for c in posthog.capture.call_args_list
+        )
+
+    @pytest.mark.asyncio
+    async def test_skip_slack_does_not_spend_the_hourly_cap(self, make_app, mod_slack):
+        app = make_app()
+        for _ in range(3):
+            await _send(app, skip_slack=True)
+
+        await _send(app)
+
+        mod_slack.post_blocks.assert_awaited_once()
+
+
+class TestQuarantineOffTheResponsePath:
+    """The listener's 403 never waits on Slack (#318 item 5)."""
+
+    @pytest.mark.asyncio
+    async def test_hung_post_does_not_delay_the_403(self, make_app, mod_slack, bucket):
+        gate = asyncio.Event()
+
+        async def hang(*_args, **_kwargs):
+            await gate.wait()
+            return "1.1"
+
+        mod_slack.post_blocks.side_effect = hang
+        app = make_app()
+        with patch("routers.request.parse_request", new_callable=AsyncMock):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+                response = await asyncio.wait_for(
+                    c.post("/api/v1/request", json={"message": MESSAGE}, headers=HEADERS),
+                    timeout=1.0,
+                )
+        assert response.status_code == 403
+
+        await _settle()
+        mod_slack.post_blocks.assert_awaited_once()
+        assert bucket._state[FINGERPRINT].posts[0].ts is None  # still in flight
+        gate.set()
+        await _settle()
+        assert bucket._state[FINGERPRINT].posts[0].ts == "1.1"
+
+    @pytest.mark.asyncio
+    async def test_background_timeout_is_logged_at_warning_without_the_url(
+        self, make_app, mod_slack, caplog
+    ):
+        mod_slack.post_blocks.side_effect = httpx.ReadTimeout(
+            "timed out: https://hooks.slack.com/services/T0/B0/SECRET"
+        )
+
+        with caplog.at_level(logging.WARNING, logger="routers.request"):
+            response, _ = await _send(make_app())
+
+        assert response.status_code == 403
+        records = [r for r in caplog.records if "Quarantine" in r.getMessage()]
+        assert [r.levelno for r in records] == [logging.WARNING]
+        assert "ReadTimeout" in records[0].getMessage()
+        assert "SECRET" not in records[0].getMessage()
+
+    @pytest.mark.asyncio
+    async def test_tasks_are_held_until_done(self, make_app, mod_slack):
+        gate = asyncio.Event()
+
+        async def hang(*_args, **_kwargs):
+            await gate.wait()
+            return "1.1"
+
+        mod_slack.post_blocks.side_effect = hang
+        await _send(make_app())
+        assert len(request_module._quarantine_tasks) == 1
+
+        gate.set()
+        await _settle()
+        assert request_module._quarantine_tasks == set()
+
+
+def _rendered_blocks(mod_slack) -> dict[str, list[dict[str, Any]]]:
+    """Each post's latest blocks as Slack would show them: the post, then every edit."""
+    shown: dict[str, list[dict[str, Any]]] = {}
+    posts = mod_slack.post_blocks.call_args_list
+    for i, call in enumerate(posts, start=1):
+        shown[f"170000.00{i}"] = call.args[0]
+    for call in mod_slack.update_message.call_args_list:
+        shown[call.kwargs["ts"]] = call.kwargs["blocks"]
+    return shown
+
+
+def _counter_lines(blocks: list[dict[str, Any]]) -> int:
+    return sum("more this hour" in json.dumps(b) for b in blocks)
+
+
+class TestTrailingCounterEdit:
+    """A burst that ends inside the cooldown still converges (#318 item 4)."""
+
+    @pytest.mark.asyncio
+    async def test_one_trailing_edit_renders_the_final_count(
+        self, make_app, mod_slack, clock, sleeper
+    ):
+        app = make_app()
+        for _ in range(6):  # 3 posts, then 3 suppressions inside one cooldown
+            await _send(app)
+        assert mod_slack.update_message.await_count == 1
+        assert sleeper.delays == [QUARANTINE_SLACK_COOLDOWN_SECONDS]  # one pending, not two
+
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        sleeper.wake()
+        await _settle()
+
+        assert mod_slack.update_message.await_count == 2
+        blocks = mod_slack.update_message.call_args.kwargs["blocks"]
+        assert blocks[-1]["elements"][-1]["text"].endswith("and 3 more this hour")
+
+    @pytest.mark.asyncio
+    async def test_trailing_edit_that_wakes_early_sleeps_the_rest(
+        self, make_app, mod_slack, clock, sleeper
+    ):
+        """``asyncio.sleep`` can return a hair before the clock the bucket reads has caught up."""
+        app = make_app()
+        for _ in range(6):
+            await _send(app)
+
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS - 0.001
+        sleeper.wake()
+        await _settle()
+        assert mod_slack.update_message.await_count == 1
+        assert sleeper.delays[-1] == pytest.approx(0.001)
+
+        clock.t += 0.001
+        sleeper.wake()
+        await _settle()
+        assert mod_slack.update_message.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_later_burst_gets_its_own_trailing_edit(
+        self, make_app, mod_slack, clock, sleeper
+    ):
+        app = make_app()
+        for _ in range(6):
+            await _send(app)
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        sleeper.wake()
+        await _settle()  # the first trailing edit renders 3
+        await _send(app)  # a fourth suppression, inside the new cooldown
+
+        assert len(sleeper.delays) == 2
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        sleeper.wake()
+        await _settle()
+        blocks = mod_slack.update_message.call_args.kwargs["blocks"]
+        assert blocks[-1]["elements"][-1]["text"].endswith("and 4 more this hour")
+
+    @pytest.mark.asyncio
+    async def test_trailing_edit_waits_only_the_remaining_cooldown(self, make_app, clock, sleeper):
+        app = make_app()
+        for _ in range(4):
+            await _send(app)
+        clock.t += 12
+        await _send(app)
+
+        assert sleeper.delays == [QUARANTINE_SLACK_COOLDOWN_SECONDS - 12]
+
+    @pytest.mark.asyncio
+    async def test_a_message_that_beats_the_trailing_edit_leaves_nothing_for_it_to_do(
+        self, make_app, mod_slack, clock, sleeper
+    ):
+        app = make_app()
+        for _ in range(5):
+            await _send(app)
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        await _send(app)  # edits inline with count 3
+        assert mod_slack.update_message.await_count == 2
+
+        sleeper.wake()
+        await _settle()
+
+        assert mod_slack.update_message.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_trailing_edit_failure_is_logged_not_raised(
+        self, make_app, mod_slack, clock, sleeper, caplog
+    ):
+        app = make_app()
+        for _ in range(5):
+            await _send(app)
+        mod_slack.update_message.side_effect = SlackPostError("message_not_found")
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+
+        with caplog.at_level(logging.WARNING, logger="routers.request"):
+            sleeper.wake()
+            await _settle()
+
+        assert any("message_not_found" in r.getMessage() for r in caplog.records)
+        assert request_module._quarantine_tasks == set()
+
+    @pytest.mark.asyncio
+    async def test_edit_failure_never_logs_the_raw_httpx_message(self, make_app, mod_slack, caplog):
+        """An httpx message embeds the request URL, which on the webhook transport is the secret."""
+        mod_slack.update_message.side_effect = httpx.ReadTimeout(
+            "timed out: https://hooks.slack.com/services/T0/B0/SECRET"
+        )
+        app = make_app()
+
+        with caplog.at_level(logging.WARNING, logger="routers.request"):
+            for _ in range(4):
+                await _send(app)
+
+        records = [r for r in caplog.records if "Quarantine edit failed" in r.getMessage()]
+        assert [r.levelno for r in records] == [logging.WARNING]
+        assert "ReadTimeout" in records[0].getMessage()
+        assert "SECRET" not in records[0].getMessage()
+
+    @pytest.mark.asyncio
+    async def test_suppression_during_an_in_flight_post_is_rendered_once_recorded(
+        self, make_app, mod_slack
+    ):
+        """No edit goes to an older post meanwhile; the count lands on the newest when it has a ts."""
+        gate = asyncio.Event()
+        ready = ["170000.001", "170000.002"]
+
+        async def third_is_slow(*_args, **_kwargs):
+            if ready:
+                return ready.pop(0)
+            await gate.wait()
+            return "170000.003"
+
+        mod_slack.post_blocks.side_effect = third_is_slow
+        app = make_app()
+        for _ in range(4):  # post, post, post (in flight), then the 4th is suppressed
+            await _send(app)
+        mod_slack.update_message.assert_not_awaited()
+
+        gate.set()
+        await _settle()
+
+        mod_slack.update_message.assert_awaited_once()
+        kwargs = mod_slack.update_message.call_args.kwargs
+        assert kwargs["ts"] == "170000.003"
+        assert kwargs["blocks"][-1]["elements"][-1]["text"].endswith("and 1 more this hour")
+
+
+class TestCounterBelongsToOnePost:
+    """One counter line per key, scoped to its post, never lowered (#318 items 3 and 7)."""
+
+    @pytest.mark.asyncio
+    async def test_failure_cooldown_then_new_post_leaves_one_counter_line(
+        self, make_app, mod_slack, clock
+    ):
+        mod_slack.post_blocks.side_effect = [
+            "170000.001",
+            httpx.ReadTimeout("read timed out"),
+            "170000.003",
+        ]
+        app = make_app()
+        await _send(app)  # post 1
+        await _send(app)  # post 2 times out: slot spent, cooldown
+        clock.t += 10
+        await _send(app)  # message 3: suppressed inside the cooldown, counter lands on post 1
+        assert mod_slack.update_message.call_args.kwargs["ts"] == "170000.001"
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        await _send(app)  # message 4: cooldown over, a new post
+        await _send(app)  # message 5: the cap, counter lands on the new post
+
+        shown = _rendered_blocks(mod_slack)
+        assert _counter_lines(shown["170000.001"]) == 0
+        assert _counter_lines(shown["170000.003"]) == 1
+        assert shown["170000.003"][-1]["elements"][-1]["text"].endswith("and 1 more this hour")
+
+    @pytest.mark.asyncio
+    async def test_counter_counts_from_the_new_post_after_the_window_rolls(
+        self, make_app, mod_slack, clock
+    ):
+        app = make_app()
+        for _ in range(3):
+            await _send(app)
+            clock.t += 10
+        for _ in range(2):
+            await _send(app)  # two suppressions, both rendered on the third post
+            clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        clock.t = 1000.0 + QUARANTINE_WINDOW_SECONDS + 5  # only the first post has aged out
+        await _send(app)  # a fourth post
+        clock.t += 1
+        await _send(app)  # one suppression since it
+
+        assert mod_slack.post_blocks.await_count == 4
+        kwargs = mod_slack.update_message.call_args.kwargs
+        assert kwargs["ts"] == "170000.004"
+        assert kwargs["blocks"][-1]["elements"][-1]["text"].endswith("and 1 more this hour")
+        shown = _rendered_blocks(mod_slack)
+        assert sum(_counter_lines(b) for b in shown.values()) == 1
+
+    @pytest.mark.asyncio
+    async def test_edits_land_in_the_order_they_were_claimed(self, make_app, mod_slack, clock):
+        """A slow first edit must not finish after the second and leave the lower count."""
+        gate = asyncio.Event()
+        landed: list[str] = []
+        calls = 0
+
+        async def update(*, channel, ts, blocks):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await gate.wait()
+            landed.append(blocks[-1]["elements"][-1]["text"])
+
+        mod_slack.update_message.side_effect = update
+        app = make_app()
+        for _ in range(4):
+            await _send(app)  # the "1 more" edit is claimed and stuck at Slack
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        await _send(app)  # the "2 more" edit is claimed while the first is in flight
+        assert landed == []
+
+        gate.set()
+        await _settle()
+
+        assert landed == ["…and 1 more this hour", "…and 2 more this hour"]
