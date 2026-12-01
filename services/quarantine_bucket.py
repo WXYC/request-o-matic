@@ -50,11 +50,17 @@ class QuarantineSlot:
 
 @dataclass(frozen=True)
 class QuarantineEdit:
-    """A counter edit to make: render ``count`` on the post ``ts``, built from its ``blocks``."""
+    """A counter edit to make: render ``count`` on the post ``ts``, built from its ``blocks``.
+
+    ``restore`` holds the posts that carried the counter before this one and are restored to
+    their stored blocks, so a counter that moves (to an older post, when a newer one fails)
+    leaves one line. Each has a ``ts`` and ``blocks``.
+    """
 
     ts: str
     blocks: list[dict[str, Any]]
     count: int
+    restore: tuple[QuarantineSlot, ...] = ()
 
 
 @dataclass
@@ -198,9 +204,11 @@ class QuarantineBucket:
         assert target.ts is not None and target.blocks is not None
         state.edit_after = self._now() + QUARANTINE_SLACK_COOLDOWN_SECONDS
         target.rendered = count
-        if target not in state.carriers:
-            state.carriers.append(target)
-        return QuarantineEdit(ts=target.ts, blocks=target.blocks, count=count)
+        restore = tuple(p for p in state.carriers if p is not target)
+        for post in restore:
+            post.rendered = 0
+        state.carriers = [target]
+        return QuarantineEdit(ts=target.ts, blocks=target.blocks, count=count, restore=restore)
 
     def unclaim(self, key: str, edit: QuarantineEdit) -> None:
         """Take back an edit whose ``chat.update`` failed, so its count is owed again.

@@ -27,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterable
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -321,6 +321,33 @@ async def _render_counter(
         channel=channel,
         on_failure=failed,
     )
+    await _restore_quarantine_posts(key, edit.restore, slack=slack, bucket=bucket, channel=channel)
+
+
+async def _restore_quarantine_posts(
+    key: str,
+    posts: Iterable[QuarantineSlot],
+    *,
+    slack: SlackService,
+    bucket: QuarantineBucket,
+    channel: str,
+) -> None:
+    """Edit posts that no longer carry the counter back to their stored blocks.
+
+    A post whose restore fails goes back to the bucket, which hands it out again with the next
+    claim or new post.
+    """
+    for post in posts:
+        assert post.ts is not None and post.blocks is not None  # only carriers come here
+        await _edit_quarantine_post(
+            key,
+            post.ts,
+            post.blocks,
+            slack=slack,
+            bucket=bucket,
+            channel=channel,
+            on_failure=functools.partial(bucket.keep_carrier, key, post),
+        )
 
 
 async def _trailing_quarantine_edit(
@@ -402,23 +429,17 @@ async def _post_quarantine(
             bucket.cool_down(key, slot)
             raise
         if not posted_ts:
+            # Posted but not editable: pass over it, as for an uncertain delivery, so it does not
+            # look in flight and hold back the counter on the newest post that has a ts.
+            slot.abandoned = True
+            _converge_quarantine_counter(key, slack=slack, bucket=bucket, channel=channel)
             return
         bucket.record(slot, ts=posted_ts, blocks=blocks)
         # Take the old counter line before this post can claim one and become the carrier.
         stale = bucket.take_stale_counter(key, slot)
         # Messages withheld while this post was in flight are owed a counter on it now.
         _converge_quarantine_counter(key, slack=slack, bucket=bucket, channel=channel)
-        for post in stale:
-            assert post.ts is not None and post.blocks is not None  # see take_stale_counter
-            await _edit_quarantine_post(
-                key,
-                post.ts,
-                post.blocks,
-                slack=slack,
-                bucket=bucket,
-                channel=channel,
-                on_failure=functools.partial(bucket.keep_carrier, key, post),
-            )
+        await _restore_quarantine_posts(key, stale, slack=slack, bucket=bucket, channel=channel)
     except Exception as exc:
         logger.warning("Quarantine post failed (%s)", _describe_slack_error(exc))
 
