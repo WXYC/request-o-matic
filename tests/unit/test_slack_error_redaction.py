@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 
 from core.dependencies import (
@@ -23,7 +23,12 @@ from core.dependencies import (
     get_slack_service,
 )
 from core.exceptions import SlackPostError
-from routers.request import _describe_slack_error, router
+from routers.request import (
+    _describe_slack_error,
+    _post_degraded_to_slack,
+    post_results_to_slack,
+    router,
+)
 from services.lookup_client import LookupResponse, LookupResult, LookupServiceClient
 from tests.conftest import make_parsed_request
 
@@ -95,6 +100,24 @@ async def test_failed_slack_post_does_not_leak_webhook_url(
     ), scenario
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "post",
+    [
+        lambda slack: post_results_to_slack(slack, "play la paradoja", SAMPLE_PARSED, []),
+        lambda slack: _post_degraded_to_slack(slack, "play la paradoja", SAMPLE_PARSED, "note"),
+    ],
+    ids=["results post", "degraded post"],
+)
+async def test_failed_slack_post_drops_the_httpx_exception_chain(post):
+    """Error capture walks ``__cause__``/``__context__``; the URL-bearing error must not ride along."""
+    with pytest.raises(HTTPException) as raised:
+        await post(_rejecting_slack_service())
+
+    assert raised.value.__cause__ is None
+    assert raised.value.__suppress_context__ is True
+
+
 _SLACK_REQUEST = httpx.Request("POST", WEBHOOK_URL)
 
 
@@ -115,6 +138,8 @@ _SLACK_REQUEST = httpx.Request("POST", WEBHOOK_URL)
             SlackPostError("Slack chat.postMessage failed: channel_not_found"),
             "SlackPostError: Slack chat.postMessage failed: channel_not_found",
         ),
+        (KeyError("ts"), "KeyError: 'ts'"),
+        (TypeError("unhashable type: 'list'"), "TypeError: unhashable type: 'list'"),
     ],
 )
 def test_describe_slack_error(exc, expected):

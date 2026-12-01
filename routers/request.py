@@ -215,18 +215,19 @@ def _describe_slack_error(exc: BaseException) -> str:
     """Describe a Slack post failure in a form that is safe to log.
 
     httpx error messages embed the request URL, and on the incoming-webhook
-    transport that URL is the credential, so a third-party exception is
+    transport that URL is the credential, so an ``httpx.HTTPError`` is
     reduced to its type and (for an error status) the HTTP status code.
-    ``SlackPostError`` text is built by this service from Slack's error code
-    and keeps its message: ``not_in_channel`` naming the channel is the
-    diagnosable failure (the bot was never ``/invite``d).
+    Every other exception keeps its message: ``SlackPostError`` text is built
+    by this service from Slack's error code (``not_in_channel`` naming the
+    channel is the diagnosable failure: the bot was never ``/invite``d), and
+    a programming error such as ``KeyError`` is undiagnosable without it.
     """
     name = type(exc).__name__
-    if isinstance(exc, SlackPostError):
-        return f"{name}: {exc}"
     if isinstance(exc, httpx.HTTPStatusError):
         return f"{name}, status {exc.response.status_code}"
-    return name
+    if isinstance(exc, httpx.HTTPError):
+        return name
+    return f"{name}: {exc}"
 
 
 async def _quarantine_banned_message(
@@ -388,7 +389,7 @@ async def post_results_to_slack(
         await slack_service.post_blocks(blocks, metadata=build_slack_metadata(fingerprint))
     except Exception as e:
         logger.error("Failed to post to Slack (%s)", _describe_slack_error(e))
-        raise HTTPException(status_code=502, detail=SLACK_POST_FAILED_DETAIL) from e
+        raise HTTPException(status_code=502, detail=SLACK_POST_FAILED_DETAIL) from None
 
 
 async def _post_degraded_to_slack(
@@ -412,7 +413,7 @@ async def _post_degraded_to_slack(
         await slack_service.post_blocks(blocks, metadata=build_slack_metadata(fingerprint))
     except Exception as e:
         logger.error("Failed to post degraded message to Slack (%s)", _describe_slack_error(e))
-        raise HTTPException(status_code=502, detail=SLACK_POST_FAILED_DETAIL) from e
+        raise HTTPException(status_code=502, detail=SLACK_POST_FAILED_DETAIL) from None
 
 
 def _emit_server_timing_header(
