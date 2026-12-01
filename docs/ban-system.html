@@ -156,7 +156,8 @@
 <ul>
   <li>A ban targets a <strong>device</strong>, not a person and not an account. The target is a UUID the iOS app generates and stores in the iCloud Keychain.</li>
   <li>Ban state lives in <strong>Backend-Service</strong>. Request-O-Matic is a thin proxy over it, so there is one table and one audit trail no matter which surface issues the ban.</li>
-  <li>A banned listener is <strong>shadow-banned</strong>: their app behaves normally, and nothing reaches Slack, the parser, or the library search.</li>
+  <li>A banned listener is <strong>shadow-banned</strong>: their app behaves normally, and nothing reaches the public request channel, the parser, or the library search.</li>
+  <li>A ban <strong>quarantines rather than drops</strong>: the banned listener's raw text goes to a private moderators-only channel, at most three posts per device per hour, so the station can still see what they send.</li>
   <li><strong>Only a few accounts can ban.</strong> The authorized set is a short break-glass list from configuration, unioned with a roster that moderators edit from Slack.</li>
   <li>There is <strong>no ban control on public request posts</strong>. That is deliberate and explained below — it is not a permissions hole, and it is not an oversight.</li>
 </ul>
@@ -184,7 +185,7 @@
   <div class="scroll">
   <svg viewBox="0 0 720 236" role="img" aria-labelledby="flowtitle flowdesc" width="720" height="236">
     <title id="flowtitle">Request flow with the ban check</title>
-    <desc id="flowdesc">A request from the iOS app hits the ban check first. If the device is banned it stops there with a silent 403 and nothing further runs: no Slack post, no parsing, no library search. If it is not banned, the request is parsed, searched, and posted to the request channel in Slack, with the device fingerprint attached as private message metadata rather than visible text.</desc>
+    <desc id="flowdesc">A request from the iOS app hits the ban check first. If the device is banned it stops there with a silent 403: no public Slack post, no parsing, no library search; the raw text is quarantined to the private moderators channel instead. If it is not banned, the request is parsed, searched, and posted to the request channel in Slack, with the device fingerprint attached as private message metadata rather than visible text.</desc>
     <defs>
       <marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
         <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
@@ -217,7 +218,9 @@
       <text x="595" y="59">Library search</text>
       <text x="595" y="74" font-size="10.5" fill="#8a8378">LML</text>
       <text x="243" y="167" font-weight="600">403, silently</text>
-      <text x="243" y="183" font-size="10.5" fill="#8a8378">no Slack, no parse, no search</text>
+      <text x="243" y="183" font-size="10.5" fill="#8a8378">no public post, no parse, no search</text>
+      <text x="243" y="215" font-size="10.5" fill="#8a8378" font-style="italic">raw text quarantined to the private</text>
+      <text x="243" y="229" font-size="10.5" fill="#8a8378" font-style="italic">moderators channel, 3 per hour</text>
       <text x="595" y="167" font-weight="600">Posted to Slack</text>
       <text x="595" y="183" font-size="10.5" fill="#8a8378">the request channel</text>
       <text x="595" y="215" font-size="10.5" fill="#8a8378" font-style="italic">fingerprint rides along as private metadata,</text>
@@ -229,6 +232,19 @@
 </div>
 
 <p>From the listener's side, a ban is invisible. The app receives a refusal it already swallows, so there is no error message, no "you have been banned" screen, and no signal that would tell someone to go get a fresh fingerprint. That is the point of a shadow ban.</p>
+
+<h2>What happens to a banned listener's messages</h2>
+
+<p>A ban is a <strong>quarantine, not a drop</strong>. Silence would make an escalation from nuisance to threat look exactly like someone giving up, so the banned listener's message is posted to a private, moderators-only Slack channel. The listener cannot observe this: they still get the same silent refusal, and nothing reaches the public request channel.</p>
+
+<ul>
+  <li><strong>Raw text, unparsed.</strong> The message is never sent to the AI parser or the library search, so a banned spammer cannot spend the station's parsing quota. It is shown escaped, so a message containing a Slack mention or a disguised link renders as plain characters instead of pinging anyone, and a very long message is cut short rather than failing to post.</li>
+  <li><strong>Reason and source, no fingerprint.</strong> A line under the message reads <em>Quarantined · reason · source</em>, taken from the ban. The device fingerprint rides in the post's private metadata, exactly as on request posts, and is never shown.</li>
+  <li><strong>Three posts per device per hour.</strong> Past that, nothing new is posted; the newest quarantine post is edited to end with a single <em>…and N more this hour</em> line, refreshed at most every 30 seconds. A ban on an account rather than a device is counted per account, so switching devices does not reset it. The count lives in memory, so a redeploy lets three more through.</li>
+  <li><strong>Optional.</strong> The channel is set by <code>SLACK_MOD_CHANNEL_ID</code> and needs the bot token and the bot invited into the channel. With it unset, the ban is a plain drop exactly as before; a Slack failure is logged and never changes what the listener sees.</li>
+</ul>
+
+<p>Who can <em>read</em> the quarantine channel is ordinary Slack channel membership. That is deliberately separate from who can <em>ban</em>, described next; the two lists may differ.</p>
 
 <h2>Who can ban</h2>
 
@@ -302,7 +318,7 @@
 
 <ul>
   <li><strong>It does not record who issued a ban, in Backend-Service.</strong> The acting Slack user is captured in Request-O-Matic's own logs, but the stored ban's actor column expects a WXYC account and a Slack user has no row there. "Who banned whom" therefore survives only in rotating service logs.</li>
-  <li><strong>It does not keep a banned listener's messages.</strong> A ban is currently a hard drop, so once someone is banned the station stops being able to see what they are sending — including an escalation from nuisance to something the station would have a duty to act on. Quarantining that traffic to a moderators channel is planned, not built.</li>
+  <li><strong>It does not store quarantined messages anywhere but Slack.</strong> The moderators channel is the record; there is no separate archive, and messages withheld by the three-per-hour cap are counted, not kept. Unbanning from a quarantine post is planned, not built.</li>
   <li><strong>It does not derive moderators from station roles.</strong> Ideally being a music director or station manager would simply imply ban rights, with no list to maintain. That needs a mapping between Slack accounts and WXYC accounts that nothing stores today.</li>
   <li><strong>It has never been used in anger.</strong> No ban has ever been issued against a real listener. This is insurance, and it is worth remembering that when weighing how much machinery it deserves.</li>
 </ul>
