@@ -25,8 +25,9 @@ Slack remains the only hard dependency: if it fails, the endpoint returns 502.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -68,7 +69,7 @@ from services.ban_check_client import BanCheckClient, BanCheckResult, BanCheckUn
 from services.fingerprint import normalize_fingerprint
 from services.lookup_client import LookupRequest, LookupServiceClient
 from services.parser import GROQ_MODEL, MessageType, ParsedRequest, parse_request
-from services.quarantine_bucket import QuarantineBucket, QuarantineSlot
+from services.quarantine_bucket import QuarantineBucket, QuarantineEdit, QuarantineSlot
 from services.slack import (
     build_quarantine_blocks,
     build_simple_slack_blocks,
@@ -273,21 +274,62 @@ async def _edit_quarantine_post(
     slack: SlackService,
     bucket: QuarantineBucket,
     channel: str,
+    on_failure: Callable[[], None] | None = None,
 ) -> None:
     """``chat.update`` a quarantine post, in the order this key's edits were claimed.
 
     Logs a failure at WARNING (via :func:`_describe_slack_error`, never the raw httpx message)
-    rather than raising: nobody awaits a background task.
+    and calls ``on_failure`` rather than raising: nobody awaits a background task.
     """
     try:
         async with bucket.edit_lock(key):
             await slack.update_message(channel=channel, ts=ts, blocks=blocks)
     except Exception as exc:
         logger.warning("Quarantine edit failed (%s)", _describe_slack_error(exc))
+        if on_failure is not None:
+            on_failure()
+
+
+async def _render_counter(
+    key: str,
+    edit: QuarantineEdit,
+    *,
+    slack: SlackService,
+    bucket: QuarantineBucket,
+    channel: str,
+    retry: bool = True,
+) -> None:
+    """Make a claimed counter edit. If it fails, the count is owed again, and with ``retry``
+    a trailing edit tries once more after the cooldown (a failed retry waits for the next
+    suppression, so a broken channel costs at most two calls per claim)."""
+
+    def failed() -> None:
+        bucket.unclaim(key, edit)
+        if retry and bucket.begin_trailing(key):
+            _spawn_quarantine_task(
+                _trailing_quarantine_edit(
+                    key, slack=slack, bucket=bucket, channel=channel, retry=False
+                )
+            )
+
+    await _edit_quarantine_post(
+        key,
+        edit.ts,
+        with_suppressed_counter(edit.blocks, edit.count),
+        slack=slack,
+        bucket=bucket,
+        channel=channel,
+        on_failure=failed,
+    )
 
 
 async def _trailing_quarantine_edit(
-    key: str, *, slack: SlackService, bucket: QuarantineBucket, channel: str
+    key: str,
+    *,
+    slack: SlackService,
+    bucket: QuarantineBucket,
+    channel: str,
+    retry: bool = True,
 ) -> None:
     """Wait out the key's edit cooldown, then render whatever has been withheld since.
 
@@ -302,13 +344,8 @@ async def _trailing_quarantine_edit(
             bucket.end_trailing(key)
         edit = bucket.claim_edit(key)
         if edit is not None:
-            await _edit_quarantine_post(
-                key,
-                edit.ts,
-                with_suppressed_counter(edit.blocks, edit.count),
-                slack=slack,
-                bucket=bucket,
-                channel=channel,
+            await _render_counter(
+                key, edit, slack=slack, bucket=bucket, channel=channel, retry=retry
             )
     except Exception as exc:
         logger.warning("Quarantine edit failed (%s)", _describe_slack_error(exc))
@@ -321,14 +358,7 @@ def _converge_quarantine_counter(
     edit = bucket.claim_edit(key)
     if edit is not None:
         _spawn_quarantine_task(
-            _edit_quarantine_post(
-                key,
-                edit.ts,
-                with_suppressed_counter(edit.blocks, edit.count),
-                slack=slack,
-                bucket=bucket,
-                channel=channel,
-            )
+            _render_counter(key, edit, slack=slack, bucket=bucket, channel=channel)
         )
     elif bucket.begin_trailing(key):
         _spawn_quarantine_task(
@@ -378,8 +408,17 @@ async def _post_quarantine(
         stale = bucket.take_stale_counter(key, slot)
         # Messages withheld while this post was in flight are owed a counter on it now.
         _converge_quarantine_counter(key, slack=slack, bucket=bucket, channel=channel)
-        if stale is not None:
-            await _edit_quarantine_post(key, *stale, slack=slack, bucket=bucket, channel=channel)
+        for post in stale:
+            assert post.ts is not None and post.blocks is not None  # see take_stale_counter
+            await _edit_quarantine_post(
+                key,
+                post.ts,
+                post.blocks,
+                slack=slack,
+                bucket=bucket,
+                channel=channel,
+                on_failure=functools.partial(bucket.keep_carrier, key, post),
+            )
     except Exception as exc:
         logger.warning("Quarantine post failed (%s)", _describe_slack_error(exc))
 

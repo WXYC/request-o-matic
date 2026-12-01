@@ -847,6 +847,10 @@ class TestTrailingCounterEdit:
         with caplog.at_level(logging.WARNING, logger="routers.request"):
             sleeper.wake()
             await _settle()
+            assert len(request_module._quarantine_tasks) == 1  # the one retry
+            clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+            sleeper.wake()
+            await _settle()
 
         assert any("message_not_found" in r.getMessage() for r in caplog.records)
         assert request_module._quarantine_tasks == set()
@@ -872,7 +876,7 @@ class TestTrailingCounterEdit:
     async def test_suppression_during_an_in_flight_post_is_rendered_once_recorded(
         self, make_app, mod_slack
     ):
-        """No edit goes to an older post meanwhile; the count lands on the newest when it has a ts."""
+        """No edit goes to an older post meanwhile; the count lands on the newest once recorded."""
         gate = asyncio.Event()
         ready = ["170000.001", "170000.002"]
 
@@ -1022,6 +1026,39 @@ class TestCounterBelongsToOnePost:
         assert _counter_lines(shown["170000.003"]) == 0
         assert sum(_counter_lines(b) for b in shown.values()) == 0
 
+    @pytest.mark.asyncio
+    async def test_old_carrier_is_restored_when_the_new_post_is_owed_a_counter_at_once(
+        self, make_app, mod_slack, clock
+    ):
+        """The restore is taken before the new post claims a counter and becomes the carrier."""
+        gate = asyncio.Event()
+        calls = 0
+
+        async def post(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            n = calls
+            if n == 4:
+                await gate.wait()
+            if n == 5:
+                raise httpx.ConnectError("refused", request=_SLACK_REQUEST)
+            return f"170000.00{n}"
+
+        mod_slack.post_blocks.side_effect = post
+        app = make_app()
+        for _ in range(4):  # three posts, then one suppression rendered on the third
+            await _send(app)
+        clock.t += QUARANTINE_WINDOW_SECONDS + 1
+        await _send(app)  # post 4: in flight
+        await _send(app)  # post 5: refused, which starts the cooldown
+        await _send(app)  # suppressed inside the cooldown, owed to post 4
+        gate.set()
+        await _settle()
+
+        shown = _rendered_blocks(mod_slack)
+        assert _counter_lines(shown["170000.003"]) == 0
+        assert _counter_lines(shown["170000.004"]) == 1
+
 
 class TestTrailingEditErrors:
     """The trailing edit's own bookkeeping never escapes its unawaited task."""
@@ -1085,3 +1122,66 @@ class TestDrainQuarantineTasks:
         assert tasks[0].cancelled()
         assert request_module._quarantine_tasks == set()
         assert mod_slack.update_message.await_count == 1  # the trailing edit never ran
+
+
+class TestFailedEditsAreRetried:
+    """A failed ``chat.update`` is not taken as rendered."""
+
+    @pytest.mark.asyncio
+    async def test_a_failed_counter_edit_is_retried_once_the_cooldown_ends(
+        self, make_app, mod_slack, clock, sleeper
+    ):
+        mod_slack.update_message.side_effect = [httpx.ReadTimeout("read timed out"), None]
+        app = make_app()
+        for _ in range(4):  # three posts, then a suppression whose edit fails
+            await _send(app)
+        assert sleeper.delays == [QUARANTINE_SLACK_COOLDOWN_SECONDS]
+
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        sleeper.wake()
+        await _settle()
+
+        assert mod_slack.update_message.await_count == 2
+        kwargs = mod_slack.update_message.call_args.kwargs
+        assert kwargs["ts"] == "170000.003"
+        assert kwargs["blocks"][-1]["elements"][-1]["text"].endswith("and 1 more this hour")
+
+    @pytest.mark.asyncio
+    async def test_a_failed_retry_is_not_retried_again(self, make_app, mod_slack, clock, sleeper):
+        mod_slack.update_message.side_effect = SlackPostError("message_not_found")
+        app = make_app()
+        for _ in range(4):
+            await _send(app)
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        sleeper.wake()
+        await _settle()
+
+        assert mod_slack.update_message.await_count == 2
+        assert len(sleeper.delays) == 1
+        assert request_module._quarantine_tasks == set()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_restore_is_retried_when_the_next_post_is_recorded(
+        self, make_app, mod_slack, clock
+    ):
+        updates = 0
+        landed: dict[str, list[dict[str, Any]]] = {}
+
+        async def update(*, channel, ts, blocks):
+            nonlocal updates
+            updates += 1
+            if updates == 2:  # the first restore of the old carrier
+                raise httpx.ReadTimeout("read timed out")
+            landed[ts] = blocks
+
+        mod_slack.update_message.side_effect = update
+        app = make_app()
+        for _ in range(4):  # three posts, then one suppression rendered on the third
+            await _send(app)
+        clock.t += QUARANTINE_WINDOW_SECONDS + 1
+        await _send(app)  # post 4: restoring post 3 fails
+        assert _counter_lines(landed["170000.003"]) == 1
+        clock.t += QUARANTINE_SLACK_COOLDOWN_SECONDS
+        await _send(app)  # post 5: post 3 is handed back and restored
+
+        assert _counter_lines(landed["170000.003"]) == 0

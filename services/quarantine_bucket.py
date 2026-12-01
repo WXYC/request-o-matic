@@ -65,10 +65,11 @@ class _State:
     post_after: float = float("-inf")
     edit_after: float = float("-inf")
     trailing: bool = False
-    #: The post now showing a counter. Kept apart from ``posts`` so the window's expiry and the
-    #: sweep cannot lose it before :meth:`QuarantineBucket.take_stale_counter` restores it; one
-    #: per key, dropped once restored.
-    carrier: QuarantineSlot | None = None
+    #: The posts that may be showing a counter: normally one, two while a failed restore waits
+    #: for the next post. Kept apart from ``posts`` so the window's expiry and the sweep cannot
+    #: lose one before :meth:`QuarantineBucket.take_stale_counter` restores it; dropped once
+    #: restored.
+    carriers: list[QuarantineSlot] = field(default_factory=list)
     #: Serializes this key's ``chat.update`` calls so edits land in the order they were claimed.
     edit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -102,7 +103,7 @@ class QuarantineBucket:
         state = self._state.get(key) or _State()
         now = self._now()
         self._expire(state, now)
-        if state.posts or state.suppressed_at or state.post_after > now or state.carrier:
+        if state.posts or state.suppressed_at or state.post_after > now or state.carriers:
             self._state[key] = state
         else:
             self._state.pop(key, None)
@@ -171,9 +172,10 @@ class QuarantineBucket:
         post. While that post has no ``ts`` yet (its Slack call is in flight) there is no target,
         rather than falling back to an older post that would keep a stale counter line once the
         newest is recorded. A post abandoned by :meth:`cool_down` will never get a ``ts``, so it
-        is passed over.
+        is passed over, and so is one that has aged out since :meth:`admit` last pruned.
         """
-        live = [p for p in state.posts if not p.abandoned]
+        cutoff = self._now() - QUARANTINE_WINDOW_SECONDS
+        live = [p for p in state.posts if not p.abandoned and p.at > cutoff]
         if not live or live[-1].ts is None or live[-1].blocks is None:
             return None
         count = state.suppressed_total - live[-1].base
@@ -196,8 +198,20 @@ class QuarantineBucket:
         assert target.ts is not None and target.blocks is not None
         state.edit_after = self._now() + QUARANTINE_SLACK_COOLDOWN_SECONDS
         target.rendered = count
-        state.carrier = target
+        if target not in state.carriers:
+            state.carriers.append(target)
         return QuarantineEdit(ts=target.ts, blocks=target.blocks, count=count)
+
+    def unclaim(self, key: str, edit: QuarantineEdit) -> None:
+        """Take back an edit whose ``chat.update`` failed, so its count is owed again.
+
+        A no-op when a later claim has superseded it. The throttle stays started, so a retry
+        waits out the cooldown.
+        """
+        state = self._state.get(key)
+        for post in [*state.posts, *state.carriers] if state else []:
+            if post.ts == edit.ts and post.rendered == edit.count:
+                post.rendered = 0
 
     def edit_wait(self, key: str) -> float | None:
         """Seconds until the counter edit owed to this key is due (0: now), None if none is owed."""
@@ -224,24 +238,31 @@ class QuarantineBucket:
         if state is not None:
             state.trailing = False
 
-    def take_stale_counter(
-        self, key: str, new_target: QuarantineSlot
-    ) -> tuple[str, list[dict[str, Any]]] | None:
-        """``(ts, blocks)`` of an older post still showing a counter, so it can be restored.
+    def take_stale_counter(self, key: str, new_target: QuarantineSlot) -> list[QuarantineSlot]:
+        """The older posts that may still show a counter, to restore to their stored blocks.
 
-        Called once ``new_target`` is recorded and becomes the post counters go to, before any
-        counter is claimed for it: the caller edits the old post back to its stored blocks,
-        leaving one counter line per key. The carrier is found even after it has aged out of the
-        window.
+        Called once ``new_target`` is recorded, before any counter is claimed for it, so one
+        counter line is left per key. Carriers are found even after they have aged out of the
+        window. Empty unless ``new_target`` is the newest live post: an older post recorded
+        late must not take the counter off a newer one. Each handed back post has a ``ts`` and
+        ``blocks`` (:meth:`claim_edit` only targets such posts); give one back with
+        :meth:`keep_carrier` if its restore fails.
         """
         state = self._state.get(key)
-        carrier = state.carrier if state else None
-        if state is None or carrier is None or carrier is new_target:
-            return None
-        state.carrier = None
-        carrier.rendered = 0
-        assert carrier.ts is not None and carrier.blocks is not None  # set by claim_edit
-        return carrier.ts, carrier.blocks
+        live = [p for p in state.posts if not p.abandoned] if state else []
+        if state is None or not live or live[-1] is not new_target:
+            return []
+        stale = [p for p in state.carriers if p is not new_target]
+        state.carriers = [p for p in state.carriers if p is new_target]
+        for post in stale:
+            post.rendered = 0
+        return stale
+
+    def keep_carrier(self, key: str, post: QuarantineSlot) -> None:
+        """Hand back a post whose restore failed, so the next new post restores it again."""
+        carriers = self._get(key).carriers
+        if post not in carriers:
+            carriers.append(post)
 
     def edit_lock(self, key: str) -> asyncio.Lock:
         """The lock that orders this key's ``chat.update`` calls."""
