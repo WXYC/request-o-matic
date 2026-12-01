@@ -2,6 +2,14 @@
 
 Three operator endpoints on request-o-matic for managing request-line bans. ROM is a thin proxy: ban state lives in Backend-Service (BS#1261 `banned_fingerprints` table). This API exists so operators can manage bans without writing SQL or learning Backend-Service's better-auth admin flow.
 
+## What a ban does to the listener's messages
+
+A ban is a shadow-ban: the listener gets `403 Request blocked` (iOS swallows it silently), nothing reaches the public request channel, and neither Groq nor LML is called. Since [#292](https://github.com/WXYC/request-o-matic/issues/292) a ban is a **quarantine rather than a pure drop**: when `SLACK_MOD_CHANNEL_ID` is set, the banned listener's raw message is posted, unparsed, to that private moderators-only channel with a context line `🚫 Quarantined · reason: <ban_reason> · source: <ban_source>` (each part only when Backend-Service supplied it; there is no ban date to show). The fingerprint is never rendered; it rides in the post's private `metadata` only.
+
+Quarantine is capped at **three posts per fingerprint per rolling hour**. Further messages are not posted; instead the newest quarantine post is edited in place to end with a single `…and N more this hour` line. The counter is in-process, so a redeploy lets three more through. A ban by account with no device fingerprint is bucketed by user id instead.
+
+Every banned request's `request_blocked` PostHog event carries `quarantined` — `true` only when a new post was made, `false` when the channel or bot token is unset, the cap suppressed it, or the Slack call failed. A quarantine failure never changes the listener's 403. If `quarantined` is always `false` while the channel is set, check the logs for `Quarantine post failed`: `not_in_channel` means the bot was never `/invite`d.
+
 ## When to use this vs the Slack-native ban menu (#152)
 
 **This HTTP API is the operator path today.** The "Ban requester" overflow menu no longer rides on public request posts, so there is currently no in-Slack way to originate a ban; it is being re-homed to a moderators-only channel (see below). Both surfaces call the same `services/ban_service.py.ban(...)`, so when the menu returns the audit trail will be identical either way — see `banned_by_user_id` below.
@@ -284,6 +292,7 @@ See [`docs/env-vars.md`](env-vars.md) for the canonical reference. The vars this
 - `BS_INTERNAL_BANS_URL` — base URL of BS's CRUD.
 - `BS_INTERNAL_MODERATORS_URL` — base URL of BS's moderator roster, backing `/request-mods`. Unset degrades to the break-glass allowlist; it does **not** 503 the way the bans URL does.
 - `BS_INTERNAL_KEY` — shared secret with BS's `ROM_INTERNAL_KEY`, used by both `/internal` surfaces.
+- `SLACK_MOD_CHANNEL_ID` — private moderators channel that quarantines banned listeners' messages (needs `SLACK_BOT_TOKEN` and the bot `/invite`d). Unset leaves the ban a pure drop.
 
 ## Related
 

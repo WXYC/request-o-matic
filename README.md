@@ -71,6 +71,11 @@ SLACK_USE_BOT_TOKEN=false
 SLACK_BOT_TOKEN=xoxb-your-bot-token
 SLACK_CHANNEL_ID=C0123456789
 
+# Optional - private moderators channel that quarantines banned listeners'
+# messages (#292). Needs SLACK_BOT_TOKEN (not SLACK_USE_BOT_TOKEN) and the bot
+# /invited. Unset = no quarantine; the ban path is unchanged.
+SLACK_MOD_CHANNEL_ID=C0987654321
+
 # Optional - Slack "Ban requester" menu (see docs/admin-bans.md). Both
 # fail closed when unset: no signing secret means every /slack/interactivity
 # callback is rejected, and an empty allowlist contributes nobody to the
@@ -332,6 +337,7 @@ If Slack integration fails:
 | `SLACK_USE_BOT_TOKEN` | No | false | Post via `chat.postMessage` with `SLACK_BOT_TOKEN` instead of the incoming webhook |
 | `SLACK_BOT_TOKEN` | No | - | Slack bot token (`xoxb-...`); required when `SLACK_USE_BOT_TOKEN=true` |
 | `SLACK_CHANNEL_ID` | No | - | Channel ID to post to via `chat.postMessage`; required when `SLACK_USE_BOT_TOKEN=true` |
+| `SLACK_MOD_CHANNEL_ID` | No | - | Private moderators channel where a banned listener's raw message is quarantined (3/hour per fingerprint). Needs `SLACK_BOT_TOKEN` and the bot `/invite`d; unset = no quarantine, ban path unchanged |
 | `PORT` | No | 8000 | Port for the application to listen on |
 | `HOST` | No | 0.0.0.0 | Host to bind the server to |
 | `LOG_LEVEL` | No | INFO | Logging level (DEBUG, INFO, WARNING, ERROR) |
