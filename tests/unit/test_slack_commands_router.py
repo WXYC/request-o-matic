@@ -635,7 +635,7 @@ class TestStaleInitialUsersRetry:
         delegate to a sibling `except Exception` on the same try: a handler
         never catches what another handler raises, so the inner one has to
         cover it itself. Otherwise this route returns a 500, and an unhandled
-        500 here ships the frame's locals (settings included) to Sentry.
+        500 here is a PostHog `$exception` event instead of a clean refusal.
         """
         slack = _mock_slack_service()
         slack.open_view = AsyncMock(

@@ -87,9 +87,9 @@ class TestUnauthorizedUser:
     def test_non_string_user_id_denies_without_raising(self, user_id):
         """Both call sites read this out of ``json.loads`` output, which is
         typed ``Any``. An unhashable value reaching the ``in`` test raises
-        TypeError, and on this route an uncaught exception is a 500 whose
-        Sentry event carries the settings object -- so shape has to fail
-        closed the same way value does.
+        TypeError, and on this route an uncaught exception is a 500 and a
+        PostHog ``$exception`` event -- so shape has to fail closed the same
+        way value does.
         """
         assert is_authorized_slack_user(user_id, "U01ABC,U02DEF") is False
 
@@ -288,8 +288,13 @@ class TestDegradedIsDistinguishableFromDenied:
             await resolve_authorized_users(_failing_client(), "U01ABC")
 
         mock_crumb.assert_called_once_with(
-            category="slack_ban",
-            message="Moderator roster unavailable; authorized set degraded to the env allowlist",
+            # Its own category: the router's denial breadcrumb is `slack_ban`,
+            # and a shared category would overwrite this one in the same request.
+            category="slack_ban.roster_degraded",
+            message=(
+                "Moderator roster unavailable; authorized set degraded to the env allowlist "
+                "(1 entries)"
+            ),
         )
 
     @pytest.mark.asyncio

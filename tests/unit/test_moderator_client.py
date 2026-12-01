@@ -432,8 +432,8 @@ class TestEveryFailureFunnelsIntoModeratorClientError:
     """The client's contract, which callers' fail-closed logic depends on.
 
     `resolve_authorized_users` catches `ModeratorClientError` and nothing else.
-    Anything that escapes is a 500 on the ban-authorization path -- and since
-    Sentry captures frame locals by default, that 500 ships the settings object.
+    Anything that escapes is a 500 on the ban-authorization path, and a PostHog
+    `$exception` event instead of a fail-closed refusal.
     """
 
     @pytest.mark.asyncio

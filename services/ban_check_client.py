@@ -21,7 +21,7 @@ Contract (relevant subset):
   v3.1 iOS clients in production send no Authorization header, and an invalid
   JWT (e.g. from a stale install) must not break them.
 * Network errors, timeouts, and 5xx → ``BanCheckUnavailableError``. The router
-  fails open: log a Sentry breadcrumb, emit ``degraded_mode=ban_check_unavailable``,
+  fails open: leave a PostHog breadcrumb, emit ``degraded_mode=ban_check_unavailable``,
   and proceed with the request.
 
 No ``X-Internal-Key`` header is forwarded: the BS endpoint is intentionally
@@ -52,7 +52,7 @@ class BanCheckUnavailableError(Exception):
     """Raised when the BS ban-check endpoint is unreachable or returns 5xx/400.
 
     The router catches this and fails open: the listener's request proceeds
-    through the existing pipeline, a Sentry breadcrumb is recorded, and a
+    through the existing pipeline, a PostHog breadcrumb is recorded, and a
     ``degraded_mode=ban_check_unavailable`` telemetry property is emitted so
     operators can see the outage in PostHog.
     """
@@ -86,9 +86,7 @@ class BanCheckClient:
     Args:
         url: Full URL of the BS endpoint, e.g.
             ``http://localhost:8082/auth/check-request-ban``.
-        http_client: Shared ``httpx.AsyncClient`` (Sentry's httpx integration
-            adds distributed tracing so the BS call appears as a child span
-            of ``handle_request``).
+        http_client: Shared ``httpx.AsyncClient``.
         timeout: Per-request timeout in seconds. BS's handler does a JWT
             signature verify + 1-2 DB lookups; ~5s is plenty.
         retry_delay: Currently unused — kept as a no-op kwarg so the

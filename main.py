@@ -10,7 +10,6 @@ from wxyc_fastapi.healthcheck import liveness_router
 from wxyc_fastapi.observability import (
     flush_posthog,
     init_error_tracking,
-    init_sentry,
     shutdown_posthog,
 )
 
@@ -28,16 +27,6 @@ from routers.slack_interactivity import router as slack_interactivity_router
 load_dotenv()
 
 settings = get_settings()
-
-init_sentry(
-    dsn=settings.sentry_dsn,
-    service_name="request-o-matic",
-    environment=settings.deployment_environment,
-    release=settings.app_version,
-    # Tracing is off until the Sentry removal (#302). init_sentry defaults this
-    # to 1.0; error capture stays on for the parity window (Backend-Service#3415).
-    traces_sample_rate=0.0,
-)
 
 install_groq_retry_breadcrumbs()
 

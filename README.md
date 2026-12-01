@@ -345,7 +345,7 @@ If Slack integration fails:
 | `ENABLE_TELEMETRY` | No | true | Enable/disable PostHog telemetry |
 | `POSTHOG_API_KEY` | No | - | PostHog project API key for telemetry tracking |
 | `POSTHOG_HOST` | No | https://us.i.posthog.com | PostHog host URL |
-| `SENTRY_DSN` | No | - | Sentry DSN for error tracking |
+| `POSTHOG_ERRORS_API_KEY` | No | - | PostHog project key for error tracking (ERROR logs and unhandled exceptions become `$exception` events); unset disables it |
 | `ADMIN_TOKEN` | No | - | Bearer token gating `/admin/bans`. Fail-closed when unset. |
 | `BS_INTERNAL_BANS_URL` | No | - | Base URL of Backend-Service's `/internal/banned-fingerprints` CRUD (BS#1261). |
 | `BS_INTERNAL_MODERATORS_URL` | No | - | Base URL of Backend-Service's `/internal/slack-ban-moderators` roster (BS#2045), backing `/request-mods`. Unset falls back to `SLACK_BAN_AUTHORIZED_USERS` alone and makes `/request-mods` refuse visibly — it does **not** 503 like the bans URL. |
@@ -362,7 +362,7 @@ If Slack integration fails:
 3. **Centralized Configuration**: Pydantic Settings for type-safe, validated configuration
 4. **Async Throughout**: All I/O operations use async/await for optimal performance
 5. **Custom Exceptions**: Domain-specific exceptions for better error handling and debugging
-6. **Error Tracking**: Sentry integration for production error monitoring with breadcrumbs for debugging
+6. **Error Tracking**: PostHog error tracking via [wxyc-fastapi](https://github.com/WXYC/wxyc-fastapi)'s `init_error_tracking`, with breadcrumbs for debugging
 
 ### Service Lifecycle
 

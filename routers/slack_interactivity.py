@@ -58,7 +58,6 @@ from typing import Any
 from urllib.parse import parse_qs
 
 import httpx
-import sentry_sdk
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from wxyc_fastapi.observability import add_breadcrumb
@@ -155,10 +154,10 @@ def _field(payload: dict[str, Any], container: str, key: str) -> str | None:
 
     Interaction payloads are ``json.loads`` output, so every nested value is
     ``Any``. Indexing a value that turned out to be a list or a scalar raises,
-    and on this route an uncaught exception is a 500 whose Sentry event carries
-    the settings object. Only Slack can produce a payload that gets this far, so
-    a malformed shape is not attacker-reachable -- but the cost of tolerating it
-    is one isinstance check.
+    and on this route an uncaught exception is a 500 and a PostHog
+    ``$exception`` event instead of a clean refusal. Only Slack can produce a
+    payload that gets this far, so a malformed shape is not attacker-reachable
+    -- but the cost of tolerating it is one isinstance check.
     """
     nested = payload.get(container)
     if not isinstance(nested, dict):
@@ -174,11 +173,11 @@ def _nested_dict(container: Any, *keys: str) -> dict[str, Any]:
     a key present with a non-dict value returns that value, and the next
     ``.get`` on it raises ``AttributeError``. Interaction payloads are
     ``json.loads`` output, so every level is ``Any`` -- and on this route an
-    uncaught exception is a 500 whose Sentry event carries the settings object,
-    which holds every secret the process has. Only Slack can produce a
-    signature-verified payload that gets this far, so none of these shapes is
-    attacker-reachable; the cost of tolerating them is one isinstance check per
-    level, which is the same trade ``_field`` already makes.
+    uncaught exception is a 500 and a PostHog ``$exception`` event instead of a
+    clean refusal. Only Slack can produce a signature-verified payload that gets
+    this far, so none of these shapes is attacker-reachable; the cost of
+    tolerating them is one isinstance check per level, which is the same trade
+    ``_field`` already makes.
     """
     current = container
     for key in keys:
@@ -467,18 +466,13 @@ async def _handle_moderator_view_submission(
         logger.warning(
             "slack_interactivity: unauthorized moderator-roster save by user=%s", user_id
         )
-        sentry_sdk.add_breadcrumb(
-            # Not "slack_ban": category is what Sentry indexes and groups by,
-            # and it cannot be re-bucketed retroactively. Roster edits and bans
-            # are different events with different operators and blast radii.
-            category="slack_moderators",
-            level="warning",
-            message="Unauthorized moderator-roster save via Slack interactivity",
-            data={"user_id": user_id},
-        )
         add_breadcrumb(
+            # Not "slack_ban": the category becomes the tag key
+            # (`breadcrumb.<category>`), and a tag cannot be re-bucketed
+            # retroactively. Roster edits and bans are different events with
+            # different operators and blast radii.
             category="slack_moderators",
-            message="Unauthorized moderator-roster save via Slack interactivity",
+            message=f"Unauthorized moderator-roster save via Slack interactivity (user={user_id})",
         )
         return _roster_error("You are not authorized to manage moderators.")
 
@@ -617,14 +611,9 @@ async def _handle_ban_view_submission(
     )
     if not is_authorized_slack_user_in(user_id, authorized.users):
         logger.warning("slack_interactivity: unauthorized ban attempt by user=%s", user_id)
-        sentry_sdk.add_breadcrumb(
-            category="slack_ban",
-            level="warning",
-            message="Unauthorized ban attempt via Slack interactivity",
-            data={"user_id": user_id},
-        )
         add_breadcrumb(
-            category="slack_ban", message="Unauthorized ban attempt via Slack interactivity"
+            category="slack_ban",
+            message=f"Unauthorized ban attempt via Slack interactivity (user={user_id})",
         )
         if slack is not None and channel:
             await _notify_slack(
@@ -779,8 +768,8 @@ async def slack_interactivity(
 
     # errors="replace" rather than a raise: a non-UTF-8 body is only reachable
     # behind a valid signature, but letting it raise UnicodeDecodeError turns a
-    # malformed payload into a 500, and an unhandled 500 ships this frame's
-    # locals to Sentry. A body that decodes to replacement characters simply
+    # malformed payload into a 500 and a PostHog `$exception` event. A body that
+    # decodes to replacement characters simply
     # fails the parse below and gets a 400 like every other malformed payload.
     form = parse_qs(raw_body.decode("utf-8", errors="replace"))
     payload_values = form.get("payload")

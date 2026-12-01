@@ -449,7 +449,43 @@ class TestBanCheckUnreachableFailsOpen:
                 )
 
         mock_crumb.assert_called_once_with(
-            category="ban_check", message="BS /auth/check-request-ban unavailable; failing open"
+            category="ban_check",
+            message="BS /auth/check-request-ban unavailable (BS down); failing open",
+        )
+
+    @pytest.mark.asyncio
+    async def test_network_failure_breadcrumb_names_the_cause_type_not_its_text(
+        self, mock_ban_check_client, mock_lookup_client, mock_slack_service, mock_posthog
+    ):
+        """A network error's text can carry URLs; the breadcrumb takes its type only."""
+        unavailable = BanCheckUnavailableError("connect failed: https://bs.example.com/x?k=secret")
+        unavailable.__cause__ = httpx.ConnectError("https://bs.example.com/x?k=secret")
+        mock_ban_check_client.check.side_effect = unavailable
+        app = _make_app(
+            ban_check_client=mock_ban_check_client,
+            lookup_client=mock_lookup_client,
+            slack_service=mock_slack_service,
+            posthog_client=mock_posthog,
+        )
+
+        with (
+            patch(
+                "routers.request.parse_request", new_callable=AsyncMock, return_value=SAMPLE_PARSED
+            ),
+            patch("routers.request.add_breadcrumb") as mock_crumb,
+        ):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                await client.post(
+                    "/api/v1/request",
+                    json={"message": "play la paradoja"},
+                    headers={"Authorization": "Bearer eyJ..."},
+                )
+
+        mock_crumb.assert_called_once_with(
+            category="ban_check",
+            message="BS /auth/check-request-ban unavailable (ConnectError); failing open",
         )
 
     @pytest.mark.asyncio

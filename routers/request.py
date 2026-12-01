@@ -28,7 +28,6 @@ import logging
 from typing import TYPE_CHECKING
 
 import httpx
-import sentry_sdk
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from groq import (
     APIConnectionError,
@@ -104,11 +103,12 @@ _LML_TRANSIENT_ERRORS = (
 
 # Groq failures that resolve themselves. Rate limits are routine on the free
 # tier's 8000 TPM / 200k TPD buckets, and timeouts, connection errors, and 5xx
-# are Groq-side weather. These stay at WARNING, which Sentry's
-# LoggingIntegration keeps as a breadcrumb.
+# are Groq-side weather. These stay at WARNING, which stays in the service log:
+# the PostHog error handler (wxyc-fastapi `init_error_tracking`) forwards only
+# ERROR and above.
 #
 # Everything *not* in this tuple is treated as permanent and escalated to a
-# Sentry event. The allowlist runs this way round on purpose: on 2026-08-17 a
+# PostHog `$exception` event. The allowlist runs this way round on purpose: on 2026-08-17 a
 # decommissioned model pin 404'd every parse for hours while the failure logged
 # at the same WARNING as a 429, and the exception type nobody had thought to
 # enumerate is precisely the one that needs to be loud. Listing the transient
@@ -616,19 +616,17 @@ async def handle_request(
                 fingerprint=normalized_fingerprint,
             )
         except BanCheckUnavailableError as exc:
-            # Fail open: log a Sentry breadcrumb so the outage is visible in
-            # the distributed trace, and let the request proceed. The
-            # degraded_mode flag rides on the final telemetry event.
+            # Fail open: leave a breadcrumb on the request's PostHog context so
+            # any error event it captures shows the outage, and let the request
+            # proceed. The degraded_mode flag rides on the final telemetry event.
+            # The breadcrumb names a network failure by its type only, since
+            # that text can carry URLs; unchained errors carry the client's own
+            # fixed reasons ("BS returned 503").
             logger.warning("Ban check unavailable (%s); proceeding with request", exc)
-            sentry_sdk.add_breadcrumb(
-                category="ban_check",
-                level="warning",
-                message="BS /auth/check-request-ban unavailable; failing open",
-                data={"error": str(exc)},
-            )
+            reason = type(exc.__cause__).__name__ if exc.__cause__ is not None else str(exc)
             add_breadcrumb(
                 category="ban_check",
-                message="BS /auth/check-request-ban unavailable; failing open",
+                message=f"BS /auth/check-request-ban unavailable ({reason}); failing open",
             )
             ban_check_degraded = True
         else:
@@ -688,13 +686,12 @@ async def handle_request(
                 e,
             )
         else:
-            # ERROR is the entire alerting mechanism here: Sentry's
-            # LoggingIntegration is auto-enabled with event_level=ERROR, so this
-            # level -- and only this level -- becomes an event rather than a
-            # breadcrumb. `exc_info` attaches the stack trace, which also makes
-            # Sentry group on the exception type instead of the formatted
-            # message; the 404 embeds the rejected model name, so message-based
-            # grouping would split one outage across an issue per pin.
+            # ERROR is the entire alerting mechanism here: wxyc-fastapi's
+            # PosthogErrorsHandler forwards ERROR and above, so this level --
+            # and only this level -- becomes a PostHog `$exception` event (and
+            # a new issue there is what alerts). `exc_info` sends it through
+            # the SDK's capture_exception with the real exception type and
+            # stack trace; without it the event is a type-less `Message`.
             logger.error(
                 "Parsing is permanently unavailable (%s: %s). Every request will "
                 "degrade until this is fixed -- check that GROQ_MODEL=%s is still "

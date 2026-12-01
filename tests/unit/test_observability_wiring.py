@@ -1,8 +1,8 @@
 """Wiring tests for the wxyc-fastapi observability glue.
 
-Per-call behavior of `init_sentry`, `RequestTelemetry`, `init_cache_stats`,
-and `get_posthog_client` is exercised by the `wxyc-fastapi` test suite. The
-tests here pin only the rom-specific values that we pass to those primitives
+Per-call behavior of `init_error_tracking`, `RequestTelemetry`,
+`init_cache_stats`, and `get_posthog_client` is exercised by the `wxyc-fastapi`
+test suite. The tests here pin only the rom-specific values that we pass to those primitives
 (service name, distinct_id, event_prefix, api_call_keys, extra_keys), so a
 later refactor can't silently change them.
 """
@@ -16,58 +16,6 @@ from typing import cast
 from unittest.mock import patch
 
 import pytest
-
-
-def test_main_calls_init_sentry_with_request_o_matic_service_name(monkeypatch):
-    """`main` wires settings into `init_sentry` and pins the service name."""
-    monkeypatch.setenv("GROQ_API_KEY", "test_key")
-    monkeypatch.setenv("SENTRY_DSN", "https://test@sentry.io/123")
-    monkeypatch.setenv("RAILWAY_ENVIRONMENT_NAME", "staging")
-    monkeypatch.delenv("DEPLOYMENT_ENVIRONMENT", raising=False)
-
-    from config import settings as settings_module
-
-    sys.modules.pop("main", None)
-    settings_module.get_settings.cache_clear()
-
-    with patch("wxyc_fastapi.observability.init_sentry") as mock_init:
-        importlib.import_module("main")
-
-    from config.settings import Settings
-
-    mock_init.assert_called_once()
-    kwargs = mock_init.call_args.kwargs
-    assert kwargs["dsn"] == "https://test@sentry.io/123"
-    assert kwargs["service_name"] == "request-o-matic"
-    assert kwargs["environment"] == "staging"
-    assert kwargs["release"] == Settings().app_version
-
-
-def test_main_pins_sentry_traces_sample_rate_to_zero(monkeypatch):
-    """Tracing is off until the Sentry removal (#302); error capture stays on.
-
-    `init_sentry` defaults `traces_sample_rate` to 1.0, so `main` must pass 0.0
-    explicitly. Error events (`sample_rate`) keep the default so the
-    Sentry-vs-PostHog parity window (WXYC/Backend-Service#3415) still has data.
-    """
-    monkeypatch.setenv("GROQ_API_KEY", "test_key")
-    monkeypatch.setenv("SENTRY_DSN", "https://test@sentry.io/123")
-    monkeypatch.setenv("SENTRY_TRACES_SAMPLE_RATE", "1.0")
-
-    from config import settings as settings_module
-
-    sys.modules.pop("main", None)
-    settings_module.get_settings.cache_clear()
-
-    with patch("wxyc_fastapi.observability.sentry.sentry_sdk.init") as mock_sdk_init:
-        importlib.import_module("main")
-
-    mock_sdk_init.assert_called_once()
-    kwargs = mock_sdk_init.call_args.kwargs
-    assert kwargs["traces_sample_rate"] == 0.0
-    assert "traces_sampler" not in kwargs
-    assert "profiles_sample_rate" not in kwargs
-    assert kwargs["sample_rate"] == 1.0
 
 
 @pytest.mark.parametrize(
