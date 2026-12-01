@@ -4,12 +4,17 @@ Each key (the account for a user-level ban, the fingerprint otherwise) gets
 ``QUARANTINE_POSTS_PER_HOUR`` posts in a rolling window; the rest collapse into one counter line
 the caller edits in place. State is in-process: a restart letting a few
 more through is an accepted cost, and a rate bucket does not justify a shared cache.
+
+The counter belongs to one post: its count is the messages withheld since that post was
+reserved, and only the newest live post of a key ever carries it (#318).
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -17,9 +22,12 @@ QUARANTINE_POSTS_PER_HOUR = 3
 QUARANTINE_WINDOW_SECONDS = 3600
 #: Minimum gap between Slack calls a key may cause beyond its first posts: counter edits, and a
 #: retry after a failed post. Caps one key at 120 such calls an hour, well inside
-#: ``chat.update``'s Tier 3 limit. Edits happen only when another banned message arrives, so
-#: after a burst ends the counter can understate the withheld count until the next one.
+#: ``chat.update``'s Tier 3 limit. A suppression the throttle holds back is rendered by one
+#: trailing edit when the gap ends (:meth:`QuarantineBucket.begin_trailing`).
 QUARANTINE_SLACK_COOLDOWN_SECONDS = 30
+#: Every this many :meth:`QuarantineBucket.admit` calls, keys with nothing left in the window are
+#: dropped, so a key that never returns (a rotating fingerprint) does not stay in memory.
+QUARANTINE_SWEEP_EVERY = 256
 
 
 @dataclass(eq=False)
@@ -27,42 +35,79 @@ class QuarantineSlot:
     """One reserved post. :meth:`QuarantineBucket.admit` hands it out; the caller settles it."""
 
     at: float
+    #: The key's running suppression total when this post was reserved: its counter is the
+    #: total now minus this.
+    base: int = 0
     ts: str | None = None
     blocks: list[dict[str, Any]] | None = None
     #: Set by :meth:`QuarantineBucket.cool_down` when delivery was uncertain: the slot stays
     #: spent but will never get a ``ts``, so counter edits pass over it.
     abandoned: bool = False
+    #: The last counter value claimed for this post's ``ts`` (0: none), so a lower count is
+    #: never rendered over a higher one.
+    rendered: int = 0
+
+
+@dataclass(frozen=True)
+class QuarantineEdit:
+    """A counter edit to make: render ``count`` on the post ``ts``, built from its ``blocks``."""
+
+    ts: str
+    blocks: list[dict[str, Any]]
+    count: int
 
 
 @dataclass
 class _State:
     posts: list[QuarantineSlot] = field(default_factory=list)
-    suppressed_at: list[float] = field(default_factory=list)
+    suppressed_at: deque[float] = field(default_factory=deque)
+    suppressed_total: int = 0
     post_after: float = float("-inf")
     edit_after: float = float("-inf")
+    trailing: bool = False
+    #: Serializes this key's ``chat.update`` calls so edits land in the order they were claimed.
+    edit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class QuarantineBucket:
     """Rolling-window post counter keyed by user id (user-level ban) or fingerprint.
 
-    Counter edits are throttled and driven only by incoming messages, so the rendered count can
-    lag the true withheld count after a burst ends. ``now`` is injectable so tests never sleep.
+    ``now`` and ``sleep`` are injectable so tests never wait: the trailing counter edit sleeps
+    through ``sleep``. :meth:`admit` and :meth:`suppressed` prune a key; the other methods act
+    on what :meth:`admit` just pruned, so a suppressed request prunes once.
     """
 
-    def __init__(self, now: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        now: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self._now = now
+        self.sleep = sleep
         self._state: dict[str, _State] = {}
+        self._admits = 0
+
+    def _expire(self, state: _State, now: float) -> None:
+        cutoff = now - QUARANTINE_WINDOW_SECONDS
+        state.posts = [p for p in state.posts if p.at > cutoff]
+        while state.suppressed_at and state.suppressed_at[0] <= cutoff:
+            state.suppressed_at.popleft()
 
     def _prune(self, key: str) -> _State:
         """Drop entries older than the window, forgetting a key once it has none."""
-        state = self._state.pop(key, _State())
+        state = self._state.get(key) or _State()
         now = self._now()
-        cutoff = now - QUARANTINE_WINDOW_SECONDS
-        state.posts = [p for p in state.posts if p.at > cutoff]
-        state.suppressed_at = [t for t in state.suppressed_at if t > cutoff]
+        self._expire(state, now)
         if state.posts or state.suppressed_at or state.post_after > now:
             self._state[key] = state
+        else:
+            self._state.pop(key, None)
         return state
+
+    def sweep(self) -> None:
+        """Forget every key with nothing left in the window."""
+        for key in list(self._state):
+            self._prune(key)
 
     def admit(self, key: str) -> QuarantineSlot | None:
         """Reserve a post slot for this message, or return None to suppress it.
@@ -71,30 +116,34 @@ class QuarantineBucket:
         cannot all pass the check before any of them has posted. The caller settles the returned
         handle with :meth:`record` or :meth:`release`, so two in-flight posts never swap slots.
         """
+        self._admits += 1
+        if self._admits % QUARANTINE_SWEEP_EVERY == 0:
+            self.sweep()
         state = self._prune(key)
         self._state[key] = state
         now = self._now()
         if len(state.posts) < QUARANTINE_POSTS_PER_HOUR and now >= state.post_after:
-            slot = QuarantineSlot(at=now)
+            slot = QuarantineSlot(at=now, base=state.suppressed_total)
             state.posts.append(slot)
             return slot
         state.suppressed_at.append(now)
+        state.suppressed_total += 1
         return None
+
+    def _get(self, key: str) -> _State:
+        return self._state.setdefault(key, _State())
 
     def cool_down(self, key: str, slot: QuarantineSlot | None = None) -> None:
         """Hold this key's next post for ``QUARANTINE_SLACK_COOLDOWN_SECONDS``.
 
         Called with ``slot`` when delivery is uncertain (a timeout, an undecodable response, a
-        cancellation): the slot stays spent, since
-        Slack may have posted it, but is marked abandoned so :meth:`claim_edit` moves on to the
-        newest post that has a ``ts``. The cooldown stops a broken channel turning every banned
-        message into a failing Slack call.
+        cancellation): the slot stays spent, since Slack may have posted it, but is marked
+        abandoned so :meth:`claim_edit` moves on to the newest post that has a ``ts``. The
+        cooldown stops a broken channel turning every banned message into a failing Slack call.
         """
         if slot is not None:
             slot.abandoned = True
-        state = self._prune(key)
-        state.post_after = self._now() + QUARANTINE_SLACK_COOLDOWN_SECONDS
-        self._state[key] = state
+        self._get(key).post_after = self._now() + QUARANTINE_SLACK_COOLDOWN_SECONDS
 
     def release(self, key: str, slot: QuarantineSlot) -> None:
         """Give back a slot Slack definitely did not post, then :meth:`cool_down`.
@@ -102,7 +151,7 @@ class QuarantineBucket:
         For errors that prove nothing was posted: Slack's ``ok:false``, a failed connection, or
         an HTTP error status.
         """
-        posts = self._prune(key).posts
+        posts = self._get(key).posts
         if slot in posts:
             posts.remove(slot)
         self.cool_down(key)
@@ -115,30 +164,82 @@ class QuarantineBucket:
         """Messages withheld for this key inside the current window."""
         return len(self._prune(key).suppressed_at)
 
-    def claim_edit(self, key: str) -> tuple[str, list[dict[str, Any]]] | None:
-        """``(ts, blocks)`` of the newest post if a counter edit is due, else None.
+    def _owed(self, state: _State) -> tuple[QuarantineSlot, int] | None:
+        """The newest live post and the count it should show, if that exceeds what it shows.
 
-        Only the newest admitted post is ever edited, so the counter stays one line on one post.
-        While that post has no ``ts`` yet (its Slack call is in flight) this returns None without
-        starting the throttle, rather than falling back to an older post that would keep a stale
-        counter line once the newest is recorded. A post abandoned by :meth:`cool_down` will
-        never get a ``ts``, so it is passed over.
-
-        At most one edit per key per ``QUARANTINE_SLACK_COOLDOWN_SECONDS``, and only when another
-        banned message arrives: the count is recomputed at each edit, but a burst that ends inside
-        the cooldown leaves the counter understating until the key's next message. ``chat.update``
-        replaces blocks wholesale, so the stored blocks keep the edit from destroying the post.
+        Only the newest admitted post is ever the target, so the counter stays one line on one
+        post. While that post has no ``ts`` yet (its Slack call is in flight) there is no target,
+        rather than falling back to an older post that would keep a stale counter line once the
+        newest is recorded. A post abandoned by :meth:`cool_down` will never get a ``ts``, so it
+        is passed over.
         """
-        state = self._prune(key)
-        now = self._now()
         live = [p for p in state.posts if not p.abandoned]
-        if now < state.edit_after or not live:
+        if not live or live[-1].ts is None or live[-1].blocks is None:
             return None
-        newest = live[-1]
-        if newest.ts is None or newest.blocks is None:
+        count = state.suppressed_total - live[-1].base
+        return (live[-1], count) if count > live[-1].rendered else None
+
+    def claim_edit(self, key: str) -> QuarantineEdit | None:
+        """The counter edit to make now, or None when nothing is owed or the throttle holds it.
+
+        At most one edit per key per ``QUARANTINE_SLACK_COOLDOWN_SECONDS``; what the throttle
+        holds back is picked up by the trailing edit. The count is the suppressions since the
+        target post was reserved, and is only handed out when higher than the last one claimed
+        for that ``ts``. ``chat.update`` replaces blocks wholesale, so the stored blocks keep the
+        edit from destroying the post.
+        """
+        state = self._state.get(key)
+        owed = self._owed(state) if state else None
+        if state is None or owed is None or self._now() < state.edit_after:
             return None
-        state.edit_after = now + QUARANTINE_SLACK_COOLDOWN_SECONDS
-        return newest.ts, newest.blocks
+        target, count = owed
+        assert target.ts is not None and target.blocks is not None
+        state.edit_after = self._now() + QUARANTINE_SLACK_COOLDOWN_SECONDS
+        target.rendered = count
+        return QuarantineEdit(ts=target.ts, blocks=target.blocks, count=count)
+
+    def edit_wait(self, key: str) -> float | None:
+        """Seconds until the counter edit owed to this key is due (0: now), None if none is owed."""
+        state = self._state.get(key)
+        if state is None or self._owed(state) is None:
+            return None
+        return max(0.0, state.edit_after - self._now())
+
+    def begin_trailing(self, key: str) -> bool:
+        """Claim the key's single trailing edit; False if one is pending or none is owed.
+
+        A later suppression does not schedule another: the pending edit claims its count when it
+        runs, so it renders whatever has been withheld by then.
+        """
+        state = self._state.get(key)
+        if state is None or state.trailing or self._owed(state) is None:
+            return False
+        state.trailing = True
+        return True
+
+    def end_trailing(self, key: str) -> None:
+        """Release the claim :meth:`begin_trailing` made, just before the edit is claimed."""
+        state = self._state.get(key)
+        if state is not None:
+            state.trailing = False
+
+    def take_stale_counter(
+        self, key: str, new_target: QuarantineSlot
+    ) -> tuple[str, list[dict[str, Any]]] | None:
+        """``(ts, blocks)`` of an older post still showing a counter, so it can be restored.
+
+        Called once ``new_target`` is recorded and becomes the post counters go to: the caller
+        edits the old post back to its stored blocks, leaving one counter line per key.
+        """
+        for post in self._get(key).posts:
+            if post is not new_target and post.rendered and post.ts and post.blocks:
+                post.rendered = 0
+                return post.ts, post.blocks
+        return None
+
+    def edit_lock(self, key: str) -> asyncio.Lock:
+        """The lock that orders this key's ``chat.update`` calls."""
+        return self._get(key).edit_lock
 
 
 #: Process-wide instance served by ``core.dependencies.get_quarantine_bucket``.
