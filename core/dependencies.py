@@ -18,6 +18,7 @@ from services.ban_admin_client import BanAdminClient
 from services.ban_check_client import BanCheckClient
 from services.lookup_client import LookupServiceClient
 from services.moderator_client import ModeratorClient
+from services.quarantine_bucket import QuarantineBucket, quarantine_bucket
 from services.slack_signature import verify_slack_signature
 
 if TYPE_CHECKING:
@@ -676,3 +677,11 @@ async def get_slack_interactivity_service(
     if not settings.slack_bot_token:
         return None
     return SlackService(http_client, bot_token=settings.slack_bot_token)
+
+
+def get_quarantine_bucket() -> QuarantineBucket:
+    """Process-wide per-fingerprint quarantine rate limit (request-o-matic#292).
+
+    A provider rather than a bare import so tests can override it with a fresh bucket.
+    """
+    return quarantine_bucket

@@ -59,3 +59,11 @@ def test_settings_custom_values():
     assert settings.port == 9000
     assert settings.log_level == "DEBUG"
     assert settings.enable_slack_integration is False
+
+
+def test_settings_slack_mod_channel_id_defaults_none():
+    """Unset SLACK_MOD_CHANNEL_ID means banned-listener quarantine no-ops (#292)."""
+    assert Settings(groq_api_key="k").slack_mod_channel_id is None
+    assert (
+        Settings(groq_api_key="k", slack_mod_channel_id="C_MODS").slack_mod_channel_id == "C_MODS"
+    )
