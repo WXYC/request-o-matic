@@ -84,6 +84,7 @@ from services.slack import (
     MAX_PRIVATE_METADATA_LEN,
     SLACK_METADATA_EVENT_TYPE,
     UNBAN_ACTION_ID,
+    UNBAN_FOOTER_BLOCK_ID,
     strip_unban_menu,
 )
 from services.slack_authorization import is_authorized_slack_user_in, resolve_authorized_users
@@ -282,6 +283,7 @@ def _require_ban_client(ban_client: BanAdminClient | None) -> BanAdminClient:
 def _build_unban_footer_block(user_id: str) -> dict[str, Any]:
     return {
         "type": "context",
+        "block_id": UNBAN_FOOTER_BLOCK_ID,
         "elements": [{"type": "mrkdwn", "text": f"\u21a9\ufe0f Device unbanned by <@{user_id}>"}],
     }
 
@@ -337,6 +339,8 @@ async def _handle_unban_click(
         return Response(status_code=200)
 
     redacted = _redact_fingerprint(fingerprint)
+    # The Slack actor's record: actor=None below, and the footer is best-effort.
+    logger.info("slack_interactivity: user=%s unbanning fingerprint=%s", clicking_user, redacted)
     try:
         # actor=None for the reason ban_service documents: a Slack user ID has no better-auth
         # user row. The Slack actor is recorded in the footer below.

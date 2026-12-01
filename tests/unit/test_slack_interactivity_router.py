@@ -1951,6 +1951,14 @@ class TestUnbanOverflowClick:
         assert FINGERPRINT not in caplog.text
         assert FINGERPRINT[:8] in caplog.text
 
+    @pytest.mark.asyncio
+    async def test_the_log_records_which_slack_user_unbanned(self, caplog):
+        """The footer is best-effort, so the log is the record of who lifted the ban."""
+        with caplog.at_level("INFO"):
+            await _click_unban(_build_app(slack=None, ban_client=_unban_client()), _unban_payload())
+
+        assert f"user={ACTING_USER} unbanning fingerprint={FINGERPRINT[:8]}" in caplog.text
+
 
 class TestUnbanFooterSurvivesQuarantineEdits:
     """The footer is written straight to Slack, but a counter edit or carrier restore rewrites

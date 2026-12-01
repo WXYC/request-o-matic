@@ -39,6 +39,11 @@ UNBAN_ACTION_ID = "unban_requester"
 # overflow option, it is never read back, and nothing request-specific may ever be encoded here.
 UNBAN_MENU_OPTION_VALUE = "unban_requester"
 
+# block_id of the "Device unbanned by" footer a successful Unban click writes (#310). Two
+# concurrent clicks build separate footers; strip_unban_menu drops any earlier one by this id,
+# so a post never carries two.
+UNBAN_FOOTER_BLOCK_ID = "unban_footer"
+
 # Slack caps ``private_metadata`` at 3000 characters on any view payload.
 #
 # Two routers now stash state there -- the ban modal (the original consumer,
@@ -122,11 +127,14 @@ def maybe_append_unban_menu(
 
 def strip_unban_menu(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return ``blocks`` without the "Unban requester" overflow (#310), so a lifted post
-    cannot be clicked again. Other elements and blocks are kept; an ``actions`` block left
-    empty is dropped. The input is not mutated.
+    cannot be clicked again, and without any earlier unban footer, so the caller's footer is
+    the only one. Other elements and blocks are kept; an ``actions`` block left empty is
+    dropped. The input is not mutated.
     """
     stripped: list[dict[str, Any]] = []
     for block in blocks:
+        if block.get("block_id") == UNBAN_FOOTER_BLOCK_ID:
+            continue
         if block.get("type") != "actions":
             stripped.append(block)
             continue
