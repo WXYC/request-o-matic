@@ -187,3 +187,33 @@ def build_simple_slack_blocks(message: str, context: str | None = None) -> list[
         blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": context}]})
 
     return blocks
+
+
+def build_quarantine_blocks(
+    message: str, ban_reason: str | None, ban_source: str | None
+) -> list[dict[str, Any]]:
+    """Blocks for a banned listener's message posted to the moderators channel (#292).
+
+    The fingerprint is deliberately absent: it rides in ``chat.postMessage`` metadata only.
+    ``BanCheckResult`` carries no ban date, so the context line shows reason and source,
+    each only when present.
+    """
+    parts = ["🚫 Quarantined"]
+    if ban_reason:
+        parts.append(f"reason: {ban_reason}")
+    if ban_source:
+        parts.append(f"source: {ban_source}")
+    return build_simple_slack_blocks(message, " · ".join(parts))
+
+
+def with_suppressed_counter(blocks: list[dict[str, Any]], suppressed: int) -> list[dict[str, Any]]:
+    """``blocks`` plus the ``…and N more this hour`` line (#292).
+
+    Always built from the original post's blocks, so repeated edits replace the counter
+    rather than stacking a second one.
+    """
+    counter = {
+        "type": "context",
+        "elements": [{"type": "mrkdwn", "text": f"…and {suppressed} more this hour"}],
+    }
+    return [*blocks, counter]

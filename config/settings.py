@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     slack_channel_id: str | None = Field(
         None, description="Slack channel ID to post to via chat.postMessage (request-o-matic#215)"
     )
+    slack_mod_channel_id: str | None = Field(
+        None, description="Private moderators channel quarantining banned messages (#292)"
+    )
     slack_use_bot_token: bool = Field(
         default=False,
         description=(

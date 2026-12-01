@@ -52,6 +52,8 @@ from core.dependencies import (
     get_groq_client,
     get_lookup_client,
     get_posthog_client,
+    get_quarantine_bucket,
+    get_slack_interactivity_service,
     get_slack_service,
 )
 from core.server_timing import parse_server_timing
@@ -59,14 +61,17 @@ from core.server_timing import parse_server_timing
 if TYPE_CHECKING:
     from posthog import Posthog
 from models import LibraryItem, ReleaseMetadata
-from services.ban_check_client import BanCheckClient, BanCheckUnavailableError
+from services.ban_check_client import BanCheckClient, BanCheckResult, BanCheckUnavailableError
 from services.fingerprint import normalize_fingerprint
 from services.lookup_client import LookupRequest, LookupServiceClient
 from services.parser import GROQ_MODEL, MessageType, ParsedRequest, parse_request
+from services.quarantine_bucket import QuarantineBucket
 from services.slack import (
+    build_quarantine_blocks,
     build_simple_slack_blocks,
     build_slack_blocks,
     build_slack_metadata,
+    with_suppressed_counter,
 )
 from services.ua_gate import (
     UA_GATE_BAN_REASON,
@@ -199,6 +204,51 @@ def _caller_properties(
 
 
 router = APIRouter(tags=["request"])
+
+
+async def _quarantine_banned_message(
+    message: str,
+    ban_result: BanCheckResult,
+    fingerprint: str | None,
+    *,
+    slack: SlackService | None,
+    bucket: QuarantineBucket,
+    channel: str | None,
+) -> bool:
+    """Post a banned caller's raw message to the moderators channel (#292).
+
+    Returns True only when a new post was made. Never raises: an exception escaping the
+    ban branch would turn the shadow-ban 403 into a 500 and tell the listener the backend
+    is doing extra work. Raw text only -- no parse, no LML -- so quarantined traffic costs
+    no Groq quota. ``fingerprint`` is the caller's normalized header; a user-level ban
+    without one is bucketed by user id instead.
+    """
+    try:
+        key = fingerprint or ban_result.user_id
+        if not channel or slack is None or not key:
+            return False
+        if bucket.admit(key) == "suppress":
+            target = bucket.edit_target(key)
+            if target is not None:
+                ts, blocks = target
+                await slack.update_message(
+                    channel=channel,
+                    ts=ts,
+                    blocks=with_suppressed_counter(blocks, bucket.suppressed(key)),
+                )
+            return False
+        blocks = build_quarantine_blocks(message, ban_result.ban_reason, ban_result.ban_source)
+        posted_ts = await slack.post_blocks(
+            blocks, metadata=build_slack_metadata(fingerprint), channel=channel
+        )
+        if posted_ts:
+            bucket.record(key, ts=posted_ts, blocks=blocks)
+        return True
+    except Exception as exc:
+        # str(exc) rather than a bare message: SlackPostError names the channel on
+        # not_in_channel, which is the diagnosable failure (the bot was never /invited).
+        logger.error("Quarantine post failed (%s: %s)", type(exc).__name__, exc)
+        return False
 
 
 class RequestBody(BaseModel):
@@ -412,6 +462,8 @@ async def handle_request(
     http_response: Response,
     groq_client: AsyncGroq = Depends(get_groq_client),
     slack_service: SlackService | None = Depends(get_slack_service),
+    quarantine_slack: SlackService | None = Depends(get_slack_interactivity_service),
+    quarantine_bucket: QuarantineBucket = Depends(get_quarantine_bucket),
     posthog_client: Posthog | None = Depends(get_posthog_client),
     lookup_client: LookupServiceClient | None = Depends(get_lookup_client),
     ban_check_client: BanCheckClient | None = Depends(get_ban_check_client),
@@ -565,8 +617,18 @@ async def handle_request(
             ban_check_degraded = True
         else:
             if ban_result.banned:
-                # Shadow-ban semantics: no Slack, no Groq, no LML. iOS v3.2
-                # silently swallows 403 so the listener sees nothing.
+                # Shadow-ban semantics: nothing to the public channel, no Groq, no
+                # LML. iOS v3.2 silently swallows 403 so the listener sees nothing.
+                # The raw message is quarantined to the private moderators channel
+                # first (#292), so the capture below can report whether it was.
+                quarantined = await _quarantine_banned_message(
+                    request.message,
+                    ban_result,
+                    normalized_fingerprint,
+                    slack=quarantine_slack,
+                    bucket=quarantine_bucket,
+                    channel=settings.slack_mod_channel_id,
+                )
                 # PostHog capture is wrapped because a Posthog ingest outage
                 # raising here would otherwise prevent the 403 and 500 the
                 # caller instead — breaking shadow-ban (the banned listener
@@ -581,6 +643,7 @@ async def handle_request(
                                 "fingerprint": ban_result.fingerprint,
                                 "ban_reason": ban_result.ban_reason,
                                 "ban_source": ban_result.ban_source,
+                                "quarantined": quarantined,
                             },
                         )
                     except Exception:
