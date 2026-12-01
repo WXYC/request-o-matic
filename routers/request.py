@@ -250,8 +250,10 @@ async def _quarantine_banned_message(
         except SlackPostError:
             bucket.release(key, slot)  # Slack said ok:false, so nothing was posted
             raise
-        except Exception:
-            bucket.cool_down(key, slot)  # a timeout may follow delivery: keep the slot spent
+        except BaseException:
+            # A timeout may follow delivery, and a cancellation (shutdown, client disconnect)
+            # leaves it unknown: keep the slot spent, but never leave it looking in flight.
+            bucket.cool_down(key, slot)
             raise
         if posted_ts:
             bucket.record(slot, ts=posted_ts, blocks=blocks)

@@ -1,4 +1,4 @@
-"""Unit tests for the per-fingerprint quarantine rate limit (WXYC/request-o-matic#292).
+"""Unit tests for the per-account-or-fingerprint quarantine rate limit (WXYC/request-o-matic#292).
 
 The clock is injected, so nothing here sleeps.
 """

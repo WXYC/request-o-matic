@@ -2,11 +2,12 @@
 
 A banned caller still gets exactly the shadow-ban 403 (no public Slack post, no Groq, no LML);
 the raw message additionally goes to the private moderators channel over the Web API, capped
-at three posts per hour per fingerprint with the overflow collapsed into one edited counter.
+at three posts per hour per account (user-level ban) or fingerprint, with the overflow collapsed into one edited counter.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -29,7 +30,7 @@ from core.dependencies import (
     get_slack_service,
 )
 from core.exceptions import SlackPostError
-from routers.request import router
+from routers.request import _quarantine_banned_message, router
 from services.ban_check_client import BanCheckClient, BanCheckResult
 from services.quarantine_bucket import QUARANTINE_SLACK_COOLDOWN_SECONDS, QuarantineBucket
 
@@ -449,6 +450,19 @@ class TestQuarantineHardening:
         assert mod_slack.post_blocks.await_count == 3  # the uncertain post still counted
         mod_slack.update_message.assert_awaited_once()
         assert mod_slack.update_message.call_args.kwargs["ts"] == "1.3"
+
+    @pytest.mark.asyncio
+    async def test_cancelled_post_settles_its_slot_as_uncertain(self, mod_slack, bucket):
+        """A cancellation mid-post must not leave an in-flight slot that blocks counter edits."""
+        mod_slack.post_blocks.side_effect = asyncio.CancelledError
+        with pytest.raises(asyncio.CancelledError):
+            await _quarantine_banned_message(
+                MESSAGE, _banned(), FINGERPRINT, slack=mod_slack, bucket=bucket, channel="C1"
+            )
+
+        [slot] = bucket._state[FINGERPRINT].posts
+        assert slot.abandoned and slot.ts is None
+        assert bucket.admit(FINGERPRINT) is None  # the cooldown holds the next post
 
     @pytest.mark.asyncio
     async def test_failed_post_holds_retries_for_the_cooldown(self, make_app, mod_slack, clock):
