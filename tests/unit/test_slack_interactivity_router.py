@@ -30,6 +30,7 @@ from core.dependencies import (
     BAN_ADMIN_UNCONFIGURED_DETAIL,
     get_moderator_client,
     get_optional_ban_admin_client,
+    get_quarantine_bucket,
 )
 from core.exceptions import SlackPostError
 from routers.slack_interactivity import (
@@ -44,10 +45,13 @@ from routers.slack_interactivity import (
 )
 from services.ban_admin_client import BanAdminClientError
 from services.moderator_client import ModeratorClientError
+from services.quarantine_bucket import QuarantineBucket
 from services.slack import (
     BAN_BUTTON_ACTION_ID,
     BAN_MENU_OPTION_VALUE,
     SLACK_METADATA_EVENT_TYPE,
+    UNBAN_ACTION_ID,
+    UNBAN_MENU_OPTION_VALUE,
 )
 
 SIGNING_SECRET = "test-signing-secret"
@@ -83,6 +87,7 @@ def _block_actions_payload(
     fingerprint: str | None = FINGERPRINT,
     action_id: str = BAN_BUTTON_ACTION_ID,
     blocks: list | None = None,
+    option_value: str = BAN_MENU_OPTION_VALUE,
 ) -> dict:
     message: dict = {
         "ts": MESSAGE_TS,
@@ -111,7 +116,7 @@ def _block_actions_payload(
                 "type": "overflow",
                 "selected_option": {
                     "text": {"type": "plain_text", "text": "Ban requester"},
-                    "value": BAN_MENU_OPTION_VALUE,
+                    "value": option_value,
                 },
             }
         ],
@@ -228,6 +233,7 @@ def _build_app(
     ban_upstream_configured: bool = True,
     moderator_client: AsyncMock | None = None,
     moderator_upstream_configured: bool = True,
+    bucket: QuarantineBucket | None = None,
 ) -> FastAPI:
     app = FastAPI()
     app.include_router(router)
@@ -257,6 +263,9 @@ def _build_app(
         ),
     )
     app.dependency_overrides[get_settings] = lambda: settings
+    # A fresh bucket per app, so the Unban footer never touches the process-wide singleton.
+    fresh_bucket = bucket if bucket is not None else QuarantineBucket()
+    app.dependency_overrides[get_quarantine_bucket] = lambda: fresh_bucket
     if slack is not None:
         app.dependency_overrides[get_slack_interactivity_service] = lambda: slack
     # Overrides the OPTIONAL provider, which is what the route depends on now --
@@ -1702,3 +1711,275 @@ class TestEmptySaveFromARetryModalIsRefused:
 
         assert resp.status_code == 200
         assert moderators.replace_moderators.await_args[1]["slack_user_ids"] == []
+
+
+# -------------------------------------------------------------------------
+# Unban requester overflow on the moderators-channel quarantine post (#310)
+# -------------------------------------------------------------------------
+
+UNBAN_FOOTER_TEXT = f"\u21a9\ufe0f Unbanned by <@{ACTING_USER}>"
+POST_BLOCKS = [{"type": "section", "text": {"type": "mrkdwn", "text": "*hi juana*"}}]
+
+
+def _unban_payload(**kwargs: Any) -> dict:
+    kwargs.setdefault("blocks", POST_BLOCKS)
+    return _block_actions_payload(
+        action_id=UNBAN_ACTION_ID, option_value=UNBAN_MENU_OPTION_VALUE, **kwargs
+    )
+
+
+def _unban_client() -> AsyncMock:
+    client = _mock_ban_client()
+    client.unban = AsyncMock(return_value=None)
+    return client
+
+
+async def _click_unban(app: FastAPI, payload: dict):
+    body = _form_body(payload)
+    return await _post(app, body, _signed_headers(SIGNING_SECRET, body))
+
+
+class TestUnbanOverflowClick:
+    @pytest.mark.asyncio
+    async def test_authorized_click_unbans_the_metadata_fingerprint(self):
+        slack, ban_client = _mock_slack_service(), _unban_client()
+
+        resp = await _click_unban(_build_app(slack=slack, ban_client=ban_client), _unban_payload())
+
+        assert resp.status_code == 200
+        ban_client.unban.assert_awaited_once_with(fingerprint=FINGERPRINT)
+        ban_client.ban.assert_not_awaited()
+        slack.open_view.assert_not_awaited()  # no modal: unban takes no reason
+
+    @pytest.mark.asyncio
+    async def test_the_unban_is_not_attributed_to_a_slack_user(self, caplog):
+        """actor=None: a Slack user ID has no better-auth user row for BS to reference."""
+        with caplog.at_level("INFO"):
+            await _click_unban(
+                _build_app(slack=_mock_slack_service(), ban_client=_unban_client()),
+                _unban_payload(),
+            )
+
+        assert "ban_service.unban" in caplog.text
+        assert "actor=<none>" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_post_with_no_blocks_is_not_overwritten_by_a_footer_alone(self):
+        slack = _mock_slack_service()
+        payload = _unban_payload()
+        payload["message"]["blocks"] = []
+
+        resp = await _click_unban(_build_app(slack=slack, ban_client=_unban_client()), payload)
+
+        assert resp.status_code == 200
+        slack.update_message.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_overflow_option_value_is_never_read(self):
+        ban_client = _unban_client()
+        payload = _unban_payload()
+        payload["actions"][0]["selected_option"]["value"] = "00000000-0000-4000-8000-000000000000"
+
+        await _click_unban(_build_app(slack=_mock_slack_service(), ban_client=ban_client), payload)
+
+        ban_client.unban.assert_awaited_once_with(fingerprint=FINGERPRINT)
+
+    @pytest.mark.asyncio
+    async def test_ack_and_footer_are_appended_to_the_clicked_post(self):
+        slack = _mock_slack_service()
+
+        await _click_unban(_build_app(slack=slack, ban_client=_unban_client()), _unban_payload())
+
+        slack.post_ephemeral.assert_awaited_once()
+        assert slack.post_ephemeral.call_args.kwargs["user"] == ACTING_USER
+        kwargs = slack.update_message.call_args.kwargs
+        assert (kwargs["channel"], kwargs["ts"]) == (CHANNEL_ID, MESSAGE_TS)
+        assert kwargs["blocks"][:-1] == POST_BLOCKS
+        assert kwargs["blocks"][-1]["elements"][0]["text"] == UNBAN_FOOTER_TEXT
+        assert FINGERPRINT not in json.dumps(slack.mock_calls, default=str)
+
+    @pytest.mark.asyncio
+    async def test_unauthorized_click_never_unbans_and_gets_a_refusal(self):
+        slack, ban_client = _mock_slack_service(), _unban_client()
+        payload = _unban_payload(user_id="U99UNAUTHORIZED")
+
+        with patch("routers.slack_interactivity._extract_fingerprint") as extract:
+            resp = await _click_unban(_build_app(slack=slack, ban_client=ban_client), payload)
+
+        assert resp.status_code == 200
+        ban_client.unban.assert_not_awaited()
+        slack.update_message.assert_not_awaited()
+        slack.post_ephemeral.assert_awaited_once()
+        assert "not authorized" in slack.post_ephemeral.call_args.kwargs["text"].lower()
+        # Authorization comes first: an unauthorized click never reads the device UUID.
+        extract.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_roster_moderator_is_authorized_to_unban(self):
+        roster = _mock_moderator_client(["U07STORED"])
+        ban_client = _unban_client()
+        app = _build_app(
+            slack=_mock_slack_service(), ban_client=ban_client, moderator_client=roster
+        )
+
+        await _click_unban(app, _unban_payload(user_id="U07STORED"))
+
+        ban_client.unban.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_click_with_no_metadata_never_unbans(self):
+        slack, ban_client = _mock_slack_service(), _unban_client()
+
+        resp = await _click_unban(
+            _build_app(slack=slack, ban_client=ban_client), _unban_payload(fingerprint=None)
+        )
+
+        assert resp.status_code == 200
+        ban_client.unban.assert_not_awaited()
+        slack.update_message.assert_not_awaited()
+        slack.post_ephemeral.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unsigned_payload_is_401(self):
+        ban_client = _unban_client()
+        body = _form_body(_unban_payload())
+        app = _build_app(slack=_mock_slack_service(), ban_client=ban_client)
+
+        resp = await _post(app, body, {"Content-Type": "application/x-www-form-urlencoded"})
+
+        assert resp.status_code == 401
+        ban_client.unban.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unconfigured_bans_upstream_is_503_at_click_time(self):
+        app = _build_app(slack=_mock_slack_service(), ban_upstream_configured=False)
+
+        resp = await _click_unban(app, _unban_payload())
+
+        assert resp.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_a_ban_menu_click_still_opens_the_modal_and_never_unbans(self):
+        slack, ban_client = _mock_slack_service(), _unban_client()
+        app = _build_app(slack=slack, ban_client=ban_client)
+
+        resp = await _click_unban(app, _block_actions_payload())
+
+        assert resp.status_code == 200
+        slack.open_view.assert_awaited_once()
+        ban_client.unban.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing", ["post_ephemeral", "update_message"])
+    @pytest.mark.parametrize(
+        "error",
+        [SlackPostError("channel_not_found"), httpx.ConnectError("boom")],
+        ids=["slack-ok-false", "transport"],
+    )
+    async def test_a_failing_notification_after_the_unban_is_still_200(self, failing, error):
+        slack, ban_client = _mock_slack_service(), _unban_client()
+        getattr(slack, failing).side_effect = error
+
+        resp = await _click_unban(_build_app(slack=slack, ban_client=ban_client), _unban_payload())
+
+        assert resp.status_code == 200
+        ban_client.unban.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_without_a_bot_token_the_unban_still_lands(self):
+        ban_client = _unban_client()
+        app = _build_app(slack=None, ban_client=ban_client)
+        app.dependency_overrides[get_slack_interactivity_service] = lambda: None
+
+        resp = await _click_unban(app, _unban_payload())
+
+        assert resp.status_code == 200
+        ban_client.unban.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_unban_is_refused_in_the_ack_and_leaves_no_footer(self, caplog):
+        slack, ban_client = _mock_slack_service(), _unban_client()
+        ban_client.unban.side_effect = BanAdminClientError(502, {"error": "upstream_down"})
+        bucket = QuarantineBucket()
+        slot = bucket.admit(FINGERPRINT)
+        assert slot is not None
+        bucket.record(slot, ts=MESSAGE_TS, blocks=POST_BLOCKS)
+
+        with caplog.at_level("WARNING"):
+            resp = await _click_unban(
+                _build_app(slack=slack, ban_client=ban_client, bucket=bucket), _unban_payload()
+            )
+
+        assert resp.status_code == 200
+        slack.update_message.assert_not_awaited()
+        slack.post_ephemeral.assert_awaited_once()
+        assert "failed" in slack.post_ephemeral.call_args.kwargs["text"].lower()
+        assert slot.blocks == POST_BLOCKS
+        assert FINGERPRINT not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_logs_never_carry_the_whole_fingerprint(self, caplog):
+        with caplog.at_level("DEBUG"):
+            await _click_unban(
+                _build_app(slack=_mock_slack_service(), ban_client=_unban_client()),
+                _unban_payload(),
+            )
+
+        assert FINGERPRINT not in caplog.text
+        assert FINGERPRINT[:8] in caplog.text
+
+
+class TestUnbanFooterSurvivesQuarantineEdits:
+    """The footer is written straight to Slack, but a counter edit or carrier restore rewrites
+    the post from the bucket's stored blocks, so the click records it there too."""
+
+    @staticmethod
+    def _tracked_bucket() -> tuple[QuarantineBucket, Any]:
+        """A bucket whose newest post (the third of three) is the one clicked."""
+        bucket = QuarantineBucket()
+        for ts in ("1699999999.000001", "1699999999.000002", MESSAGE_TS):
+            slot = bucket.admit(FINGERPRINT)
+            assert slot is not None
+            bucket.record(slot, ts=ts, blocks=POST_BLOCKS)
+        return bucket, slot
+
+    @pytest.mark.asyncio
+    async def test_the_footer_is_recorded_in_the_stored_blocks(self):
+        bucket, slot = self._tracked_bucket()
+
+        await _click_unban(
+            _build_app(slack=_mock_slack_service(), ban_client=_unban_client(), bucket=bucket),
+            _unban_payload(),
+        )
+
+        assert slot.blocks is not None
+        assert slot.blocks[:-1] == POST_BLOCKS
+        assert slot.blocks[-1]["elements"][0]["text"] == UNBAN_FOOTER_TEXT
+
+    @pytest.mark.asyncio
+    async def test_the_next_counter_edit_keeps_the_footer(self):
+        bucket, _ = self._tracked_bucket()
+        # The clicked post may be showing a counter line; it must not be copied into the bucket.
+        shown = [*POST_BLOCKS, {"type": "context", "elements": [{"text": "…and 1 more this hour"}]}]
+        await _click_unban(
+            _build_app(slack=_mock_slack_service(), ban_client=_unban_client(), bucket=bucket),
+            _unban_payload(blocks=shown),
+        )
+
+        assert bucket.admit(FINGERPRINT) is None  # a fourth message is withheld
+        edit = bucket.claim_edit(FINGERPRINT)
+
+        assert edit is not None
+        assert [b["elements"][0]["text"] for b in edit.blocks[1:]] == [UNBAN_FOOTER_TEXT]
+        assert "more this hour" not in json.dumps(edit.blocks)
+
+    @pytest.mark.asyncio
+    async def test_a_post_the_bucket_no_longer_tracks_still_gets_the_footer(self):
+        slack = _mock_slack_service()
+
+        resp = await _click_unban(
+            _build_app(slack=slack, ban_client=_unban_client()), _unban_payload()
+        )
+
+        assert resp.status_code == 200
+        slack.update_message.assert_awaited_once()

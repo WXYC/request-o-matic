@@ -39,6 +39,7 @@ from services.quarantine_bucket import (
     QUARANTINE_WINDOW_SECONDS,
     QuarantineBucket,
 )
+from services.slack import UNBAN_ACTION_ID, UNBAN_MENU_OPTION_VALUE
 
 FINGERPRINT = "11111111-1111-4111-8111-111111111111"
 OTHER_FINGERPRINT = "22222222-2222-4222-8222-222222222222"
@@ -235,7 +236,7 @@ class TestQuarantinePost:
     async def test_context_line_shows_reason_and_source_but_no_date(self, make_app, mod_slack):
         await _send(make_app())
 
-        context = mod_slack.post_blocks.call_args.args[0][-1]["elements"][0]["text"]
+        context = mod_slack.post_blocks.call_args.args[0][1]["elements"][0]["text"]
         assert "Quarantined" in context
         assert "reason: Repeated abuse" in context
         assert "source: fingerprint" in context
@@ -248,7 +249,7 @@ class TestQuarantinePost:
         )
         await _send(make_app(ban_result=ban))
 
-        context = mod_slack.post_blocks.call_args.args[0][-1]["elements"][0]["text"]
+        context = mod_slack.post_blocks.call_args.args[0][1]["elements"][0]["text"]
         assert "None" not in context
         assert "reason" not in context
 
@@ -612,7 +613,7 @@ class TestQuarantineHardening:
         )
         await _send(make_app(ban_result=ban))
 
-        context = mod_slack.post_blocks.call_args.args[0][-1]["elements"][0]["text"]
+        context = mod_slack.post_blocks.call_args.args[0][1]["elements"][0]["text"]
         assert "reason: said &lt;!here&gt; twice" in context
 
     @pytest.mark.asyncio
@@ -629,7 +630,7 @@ class TestQuarantineHardening:
         )
         await _send(make_app(ban_result=ban))
 
-        context = mod_slack.post_blocks.call_args.args[0][-1]["elements"][0]["text"]
+        context = mod_slack.post_blocks.call_args.args[0][1]["elements"][0]["text"]
         assert len(context) <= SLACK_SECTION_LIMIT
         assert "… · source: fingerprint" in context
         assert re.search(r"&[a-z]*…", context) is None
@@ -1246,3 +1247,69 @@ class TestCounterMovesToAnOlderPost:
         kwargs = mod_slack.update_message.call_args.kwargs
         assert kwargs["ts"] == "170000.002"
         assert kwargs["blocks"][-1]["elements"][-1]["text"].endswith("and 1 more this hour")
+
+
+def _unban_elements(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        el
+        for b in blocks
+        if b.get("type") == "actions"
+        for el in b["elements"]
+        if el.get("action_id") == UNBAN_ACTION_ID
+    ]
+
+
+class TestUnbanOverflow:
+    """The Unban overflow rides on a fingerprint-ban post only (#310): an account ban cannot
+    be lifted through ``/internal/banned-fingerprints``, so its post must not offer it."""
+
+    @pytest.mark.asyncio
+    async def test_fingerprint_ban_post_has_exactly_one_inert_unban_overflow(
+        self, make_app, mod_slack
+    ):
+        await _send(make_app())
+
+        blocks = mod_slack.post_blocks.call_args.args[0]
+        elements = _unban_elements(blocks)
+        assert len(elements) == 1
+        assert elements[0]["type"] == "overflow"
+        assert [o["value"] for o in elements[0]["options"]] == [UNBAN_MENU_OPTION_VALUE]
+        assert elements[0]["options"][0]["text"]["text"] == "Unban requester"
+        assert FINGERPRINT not in json.dumps(blocks)
+
+    @pytest.mark.asyncio
+    async def test_user_level_ban_post_has_no_unban_overflow_posted_or_stored(
+        self, make_app, mod_slack
+    ):
+        app = make_app(ban_result=_user_banned())
+        for _ in range(4):  # three posts, then a counter edit rewritten from the stored blocks
+            await _send(app)
+
+        shown = _rendered_blocks(mod_slack)
+        assert len(shown) == 3
+        assert all(_unban_elements(blocks) == [] for blocks in shown.values())
+        assert mod_slack.update_message.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_overflow_survives_the_counter_edit(self, make_app, mod_slack):
+        app = make_app()
+        for _ in range(4):
+            await _send(app)
+
+        blocks = mod_slack.update_message.call_args.kwargs["blocks"]
+        assert _counter_lines(blocks) == 1
+        assert len(_unban_elements(blocks)) == 1
+
+    @pytest.mark.asyncio
+    async def test_overflow_survives_a_carrier_restore(self, make_app, mod_slack, clock):
+        app = make_app()
+        for _ in range(4):  # the counter lands on the third post
+            await _send(app)
+        clock.t += QUARANTINE_WINDOW_SECONDS + 1
+        await _send(app)  # a fourth post takes over and the third is restored
+
+        restore = [
+            c for c in mod_slack.update_message.call_args_list if c.kwargs["ts"] == "170000.003"
+        ][-1]
+        assert _counter_lines(restore.kwargs["blocks"]) == 0
+        assert len(_unban_elements(restore.kwargs["blocks"])) == 1

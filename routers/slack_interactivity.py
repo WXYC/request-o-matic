@@ -69,6 +69,7 @@ from core.dependencies import (
     SlackService,
     get_moderator_client,
     get_optional_ban_admin_client,
+    get_quarantine_bucket,
     get_slack_interactivity_service,
     verify_slack_request,
 )
@@ -77,10 +78,12 @@ from services import ban_service
 from services.ban_admin_client import BanAdminClient, BanAdminClientError
 from services.fingerprint import normalize_fingerprint
 from services.moderator_client import ModeratorClient, ModeratorClientError
+from services.quarantine_bucket import QuarantineBucket
 from services.slack import (
     BAN_BUTTON_ACTION_ID,
     MAX_PRIVATE_METADATA_LEN,
     SLACK_METADATA_EVENT_TYPE,
+    UNBAN_ACTION_ID,
 )
 from services.slack_authorization import is_authorized_slack_user_in, resolve_authorized_users
 
@@ -275,14 +278,113 @@ def _require_ban_client(ban_client: BanAdminClient | None) -> BanAdminClient:
     return ban_client
 
 
+def _build_unban_footer_block(user_id: str) -> dict[str, Any]:
+    return {
+        "type": "context",
+        "elements": [{"type": "mrkdwn", "text": f"\u21a9\ufe0f Unbanned by <@{user_id}>"}],
+    }
+
+
+async def _handle_unban_click(
+    payload: dict[str, Any],
+    slack: SlackService | None,
+    settings: Settings,
+    ban_client: BanAdminClient | None,
+    moderator_client: ModeratorClient | None,
+    bucket: QuarantineBucket,
+) -> Response:
+    """Lift the ban behind a quarantine post from its "Unban requester" overflow (#310).
+
+    Same gates as the ban click, in the same order: the ban client, then authorization (so an
+    unauthorized click never reads the device UUID out of the payload), then the fingerprint
+    from the message's own metadata. There is no modal: ``unban`` takes no reason. Everything
+    after the unban is best-effort, since it has already landed in Backend-Service.
+    """
+    client = _require_ban_client(ban_client)
+    channel = _field(payload, "channel", "id")
+    clicking_user = _field(payload, "user", "id")
+    message = payload.get("message") or {}
+
+    async def tell_clicker(text: str, description: str) -> None:
+        if slack is not None and channel and clicking_user:
+            await _notify_slack(
+                slack.post_ephemeral(channel=channel, user=clicking_user, text=text),
+                description=description,
+            )
+
+    authorized = await resolve_authorized_users(
+        moderator_client, settings.slack_ban_authorized_users
+    )
+    if not is_authorized_slack_user_in(clicking_user, authorized.users):
+        logger.warning(
+            "slack_interactivity: unauthorized unban-menu click user_id=%s", clicking_user
+        )
+        await tell_clicker("You are not authorized to unban requesters.", "unauthorized ephemeral")
+        return Response(status_code=200)
+
+    fingerprint = _extract_fingerprint(message)
+    if fingerprint is None:
+        logger.warning(
+            "slack_interactivity: unban menu clicked but message carries no usable "
+            "fingerprint metadata; ignoring"
+        )
+        await tell_clicker(
+            "This post has no device info attached to unban -- it may have been sent "
+            "before the fingerprint pipeline was live for this deployment.",
+            "no-fingerprint ephemeral notice",
+        )
+        return Response(status_code=200)
+
+    redacted = _redact_fingerprint(fingerprint)
+    try:
+        # actor=None for the reason ban_service documents: a Slack user ID has no better-auth
+        # user row. The Slack actor is recorded in the footer below.
+        await ban_service.unban(client, fingerprint=fingerprint, actor=None)
+    except BanAdminClientError as exc:
+        # Status only: the upstream body is not ours to log.
+        logger.warning(
+            "slack_interactivity: unban failed fingerprint=%s status=%d", redacted, exc.status_code
+        )
+        await tell_clicker(
+            "Unban failed -- Backend-Service rejected the request. Check the logs.",
+            f"unban-failure ephemeral fingerprint={redacted}",
+        )
+        return Response(status_code=200)
+
+    await tell_clicker("Unbanned. Messages from this device go through again.", "unban ack")
+
+    message_ts = message.get("ts")
+    blocks = message.get("blocks")
+    # chat.update replaces blocks wholesale, so a post with nothing to append to is left alone
+    # (see _build_updated_blocks).
+    if slack is not None and channel and isinstance(message_ts, str) and blocks:
+        footer = _build_unban_footer_block(clicking_user or "")
+        # Counter edits and carrier restores rewrite a post from the bucket's stored blocks, so
+        # record the footer there too; the clicked blocks are not recorded, as they may show a
+        # counter line the bucket would then stack a second one onto. One race remains: a
+        # counter edit claimed before this click but sent after the update below carries the
+        # old blocks and can erase the footer.
+        bucket.append_footer(message_ts, footer)
+        await _notify_slack(
+            slack.update_message(channel=channel, ts=message_ts, blocks=[*blocks, footer]),
+            description=f"unban footer update fingerprint={redacted}",
+        )
+    return Response(status_code=200)
+
+
 async def _handle_block_actions(
     payload: dict[str, Any],
     slack: SlackService | None,
     settings: Settings,
     ban_client: BanAdminClient | None,
     moderator_client: ModeratorClient | None,
+    bucket: QuarantineBucket,
 ) -> Response:
     actions = payload.get("actions") or []
+    if any(a.get("action_id") == UNBAN_ACTION_ID for a in actions):
+        return await _handle_unban_click(
+            payload, slack, settings, ban_client, moderator_client, bucket
+        )
     if not any(a.get("action_id") == BAN_BUTTON_ACTION_ID for a in actions):
         return Response(status_code=200)
 
@@ -769,6 +871,7 @@ async def slack_interactivity(
     # paths via _require_ban_client. See get_optional_ban_admin_client.
     ban_client: BanAdminClient | None = Depends(get_optional_ban_admin_client),
     moderator_client: ModeratorClient | None = Depends(get_moderator_client),
+    bucket: QuarantineBucket = Depends(get_quarantine_bucket),
 ) -> Response:
     """POST /slack/interactivity -- dispatch by interaction type.
 
@@ -800,7 +903,9 @@ async def slack_interactivity(
 
     interaction_type = payload.get("type")
     if interaction_type == "block_actions":
-        return await _handle_block_actions(payload, slack, settings, ban_client, moderator_client)
+        return await _handle_block_actions(
+            payload, slack, settings, ban_client, moderator_client, bucket
+        )
     if interaction_type == "view_submission":
         return await _handle_view_submission(payload, slack, ban_client, settings, moderator_client)
 

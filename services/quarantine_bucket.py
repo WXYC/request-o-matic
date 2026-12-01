@@ -274,6 +274,27 @@ class QuarantineBucket:
         if post not in carriers:
             carriers.append(post)
 
+    def append_footer(self, ts: str, footer: dict[str, Any]) -> bool:
+        """Add ``footer`` to the stored blocks of the post ``ts``, so later edits keep it (#310).
+
+        Counter edits and carrier restores rewrite a post from its stored blocks, which would
+        erase a footer written straight to Slack (the Unban click's "Unbanned by" line). The
+        caller does not know the key (an account id or a fingerprint), so every key is searched.
+        Returns False when no tracked post has this ``ts`` (aged out of memory, or a restart):
+        nothing later can rewrite such a post either. A counter edit already claimed when this
+        runs carries the old blocks and can still overwrite the footer; the window is the one
+        in-flight ``chat.update``.
+        """
+        found = False
+        for state in self._state.values():
+            for post in [*state.posts, *state.carriers]:
+                if post.ts == ts and post.blocks is not None:
+                    # A post can sit in both lists; the second pass must not add a second footer.
+                    if not post.blocks or post.blocks[-1] is not footer:
+                        post.blocks = [*post.blocks, footer]
+                    found = True
+        return found
+
     def edit_lock(self, key: str) -> asyncio.Lock:
         """The lock that orders this key's ``chat.update`` calls."""
         return self._get(key).edit_lock

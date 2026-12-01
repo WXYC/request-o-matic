@@ -9,10 +9,13 @@ from services.slack import (
     BAN_BUTTON_ACTION_ID,
     BAN_MENU_OPTION_VALUE,
     SLACK_METADATA_EVENT_TYPE,
+    UNBAN_ACTION_ID,
+    UNBAN_MENU_OPTION_VALUE,
     build_simple_slack_blocks,
     build_slack_blocks,
     build_slack_metadata,
     maybe_append_ban_button,
+    maybe_append_unban_menu,
 )
 from tests.factories import make_library_item, make_release_metadata
 
@@ -448,3 +451,42 @@ class TestBuildSimpleSlackBlocks:
         blocks = build_simple_slack_blocks(message="Duke Ellington & John Coltrane <3")
 
         assert blocks[0]["text"]["text"] == "*Duke Ellington & John Coltrane <3*"
+
+
+class TestMaybeAppendUnbanMenu:
+    """maybe_append_unban_menu (#310): offered only when a fingerprint delete can lift the ban."""
+
+    BLOCKS = [{"type": "section", "text": {"type": "mrkdwn", "text": "*hi*"}}]
+    FINGERPRINT = "11111111-1111-4111-8111-111111111111"
+
+    @pytest.mark.parametrize("ban_source", ["fingerprint", None])
+    def test_appends_one_inert_overflow_for_a_usable_fingerprint(self, ban_source):
+        result = maybe_append_unban_menu(self.BLOCKS, self.FINGERPRINT, ban_source)
+
+        assert result[:-1] == self.BLOCKS
+        menu = result[-1]["elements"][0]
+        assert (menu["type"], menu["action_id"]) == ("overflow", UNBAN_ACTION_ID)
+        assert [(o["text"]["text"], o["value"]) for o in menu["options"]] == [
+            ("Unban requester", UNBAN_MENU_OPTION_VALUE)
+        ]
+        assert self.FINGERPRINT not in json.dumps(result)
+
+    @pytest.mark.parametrize(
+        ("fingerprint", "ban_source"),
+        [
+            (FINGERPRINT, "user"),
+            (None, "fingerprint"),
+            ("", "fingerprint"),
+            ("not-a-uuid", "fingerprint"),
+        ],
+        ids=["account-ban", "no-fingerprint", "empty-fingerprint", "malformed-fingerprint"],
+    )
+    def test_no_menu_when_the_unban_could_not_lift_the_ban(self, fingerprint, ban_source):
+        assert maybe_append_unban_menu(self.BLOCKS, fingerprint, ban_source) == self.BLOCKS
+
+    def test_does_not_mutate_input_blocks(self):
+        blocks = list(self.BLOCKS)
+
+        maybe_append_unban_menu(blocks, self.FINGERPRINT, "fingerprint")
+
+        assert blocks == self.BLOCKS
