@@ -284,7 +284,8 @@ class QuarantineBucket:
         caller does not know the key (an account id or a fingerprint), so every key is searched.
         Returns False when no tracked post has this ``ts`` (aged out of memory, or a restart):
         nothing later can rewrite such a post either. A counter edit already claimed when this
-        runs carries the old blocks and can still overwrite the footer; the window is the one
+        runs carries the old blocks and can still overwrite the footer and restore the Unban
+        overflow until the next edit; the window is the one
         in-flight ``chat.update``. The Unban overflow comes off the stored blocks with it, so
         a later edit cannot put the control back on a post whose ban is already lifted.
         """

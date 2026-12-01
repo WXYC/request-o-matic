@@ -374,7 +374,7 @@ async def _handle_unban_click(
         # record the footer there too; the clicked blocks are not recorded, as they may show a
         # counter line the bucket would then stack a second one onto. One race remains: a
         # counter edit claimed before this click but sent after the update below carries the
-        # old blocks and can erase the footer.
+        # old blocks and can erase the footer and put the Unban menu back until the next edit.
         bucket.append_footer(message_ts, footer)
         await _notify_slack(
             slack.update_message(
