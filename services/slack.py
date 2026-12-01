@@ -193,6 +193,9 @@ def build_simple_slack_blocks(message: str, context: str | None = None) -> list[
 #: Room for the quarantined text inside a section's 3000-char limit, after escaping, leaving
 #: space for the bold markers and the ellipsis.
 QUARANTINE_TEXT_LIMIT = 2900
+#: Cap on the escaped ban reason, so a long reason cannot push the context line past Slack's
+#: 3000-char text limit and fail every quarantine post for that listener.
+QUARANTINE_REASON_LIMIT = 1000
 
 
 def escape_slack_text(text: str) -> str:
@@ -204,22 +207,29 @@ def escape_slack_text(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _escape_and_truncate(text: str, limit: int) -> str:
+    """Escape ``text`` and cut it to ``limit`` chars plus ``…``, never splitting an entity."""
+    escaped = escape_slack_text(text)
+    if len(escaped) <= limit:
+        return escaped
+    return re.sub(r"&[a-z]*$", "", escaped[:limit]) + "…"
+
+
 def build_quarantine_blocks(
     message: str, ban_reason: str | None, ban_source: str | None
 ) -> list[dict[str, Any]]:
     """Blocks for a banned listener's message posted to the moderators channel (#292).
 
     The raw text is escaped and, past ``QUARANTINE_TEXT_LIMIT``, truncated without splitting an
-    escape entity, so a long message cannot fail the post. The fingerprint is deliberately
+    escape entity, so a long message cannot fail the post; the ban reason likewise past
+    ``QUARANTINE_REASON_LIMIT``. The fingerprint is deliberately
     absent: it rides in ``chat.postMessage`` metadata only. ``BanCheckResult`` carries no ban
     date, so the context line shows reason and source, each only when present.
     """
-    text = escape_slack_text(message)
-    if len(text) > QUARANTINE_TEXT_LIMIT:
-        text = re.sub(r"&[a-z]*$", "", text[:QUARANTINE_TEXT_LIMIT]) + "…"
+    text = _escape_and_truncate(message, QUARANTINE_TEXT_LIMIT)
     parts = ["🚫 Quarantined"]
     if ban_reason:
-        parts.append(f"reason: {escape_slack_text(ban_reason)}")
+        parts.append(f"reason: {_escape_and_truncate(ban_reason, QUARANTINE_REASON_LIMIT)}")
     if ban_source:
         parts.append(f"source: {escape_slack_text(ban_source)}")
     return build_simple_slack_blocks(text, " · ".join(parts))

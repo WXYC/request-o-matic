@@ -502,3 +502,22 @@ class TestQuarantineHardening:
 
         context = mod_slack.post_blocks.call_args.args[0][-1]["elements"][0]["text"]
         assert "reason: said &lt;!here&gt; twice" in context
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reason", ["r" * 5000, "<" * 5000], ids=["plain", "escapes_4x"])
+    async def test_long_ban_reason_is_truncated_under_the_context_limit(
+        self, make_app, mod_slack, reason
+    ):
+        ban = BanCheckResult(
+            banned=True,
+            user_id=None,
+            fingerprint=FINGERPRINT,
+            ban_reason=reason,
+            ban_source="fingerprint",
+        )
+        await _send(make_app(ban_result=ban))
+
+        context = mod_slack.post_blocks.call_args.args[0][-1]["elements"][0]["text"]
+        assert len(context) <= SLACK_SECTION_LIMIT
+        assert "… · source: fingerprint" in context
+        assert re.search(r"&[a-z]*…", context) is None
